@@ -43,8 +43,9 @@ class PurchaseForm(StatesGroup):
     format = State()
 
 def menu(is_owner=False):
-    rows = [[KeyboardButton(text="Добавить покупку"), KeyboardButton(text="Мои расходы")]]
+    rows = [[KeyboardButton(text="Добавить покупку")]]
     if is_owner:
+        rows[0].append(KeyboardButton(text="Мои расходы"))
         rows.append([KeyboardButton(text="Отчет владельца")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
