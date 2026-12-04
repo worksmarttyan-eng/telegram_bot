@@ -139,8 +139,12 @@ async def region_button(callback: CallbackQuery, state: FSMContext):
         await callback.answer("В этой категории товаров пока нет.", show_alert=True)
         return
     await state.update_data(positions={str(p["position_id"]): p for p in positions})
-    buttons = [[InlineKeyboardButton(text=f"{p['title'][:38]} — {p['price']} USDT · Остаток: {p['available']}", callback_data=f"shop_pos:{p['position_id']}")] for p in positions]
-    await callback.message.edit_text("Выберите товар:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    lines = ["Выберите товар:\n"]
+    buttons = []
+    for index, p in enumerate(positions, 1):
+        lines.append(f"{index}. {p['title']}\n   Цена: {p['price']} USDT · Доступно: {p['available']} шт.")
+        buttons.append([InlineKeyboardButton(text=f"№{index} · {p['price']} USDT · {p['available']} шт.", callback_data=f"shop_pos:{p['position_id']}")])
+    await callback.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     await callback.answer()
 
 @router.callback_query(F.data.startswith("shop_pos:"))
