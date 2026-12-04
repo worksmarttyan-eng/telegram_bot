@@ -45,8 +45,7 @@ class PurchaseForm(StatesGroup):
 def menu(is_owner=False):
     rows = [[KeyboardButton(text="Добавить покупку")]]
     if is_owner:
-        rows[0].append(KeyboardButton(text="Мои расходы"))
-        rows.append([KeyboardButton(text="Отчет владельца")])
+        rows.append([KeyboardButton(text="Общая статистика расходов")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 async def init_db():
@@ -334,7 +333,7 @@ async def my_expenses(message: Message):
     text += [f"• {row['title']} — {int(row.get('quantity', 1))} шт. / {float(row['amount']):.2f} ({row['created_at'][:10]})" for row in rows]
     await message.answer("\n".join(text))
 
-@router.message(F.text == "Отчет владельца")
+@router.message(F.text.in_({"Отчет владельца", "Общая статистика расходов"}))
 async def owner_report(message: Message):
     if message.from_user.id != OWNER_ID:
         return
