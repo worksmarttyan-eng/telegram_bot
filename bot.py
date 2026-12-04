@@ -1,0 +1,297 @@
+import asyncio
+import logging
+import os
+import uuid
+import io
+import zipfile
+from typing import Optional
+from datetime import datetime, timedelta
+
+import aiosqlite
+import aiohttp
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
+from dotenv import load_dotenv
+from supabase import create_client
+
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN")
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+DB_PATH = os.getenv("DATABASE_PATH", "bot.sqlite3")
+SHOP_API_URL = os.getenv("SHOP_API_URL", "http://46.224.165.101/api/shop/v1")
+SHOP_API_KEY = os.getenv("SHOP_API_KEY", "")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("Не заданы SUPABASE_URL и SUPABASE_KEY")
+cloud_db = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+if not TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN")
+
+router = Router()
+
+class PurchaseForm(StatesGroup):
+    position = State()
+    amount = State()
+    quantity = State()
+    format = State()
+
+def menu(is_owner=False):
+    rows = [[KeyboardButton(text="Добавить покупку"), KeyboardButton(text="Мои расходы")]]
+    if is_owner:
+        rows.append([KeyboardButton(text="Отчет владельца")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS employees (
+            telegram_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT NOT NULL,
+            joined_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS purchases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            amount REAL NOT NULL,
+            comment TEXT,
+            status TEXT NOT NULL DEFAULT 'manual_test',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(employee_id) REFERENCES employees(telegram_id)
+        );
+        """)
+        await db.commit()
+
+async def ensure_employee(message: Message):
+    u = message.from_user
+    existing = cloud_db.table("employees").select("telegram_id").eq("telegram_id", u.id).execute().data
+    if not existing:
+        cloud_db.table("employees").insert({"telegram_id": u.id, "username": u.username, "full_name": u.full_name, "joined_at": datetime.now().isoformat()}).execute()
+
+@router.message(CommandStart())
+async def start(message: Message):
+    await ensure_employee(message)
+    await message.answer(f"Здравствуйте, {message.from_user.full_name}! Бот учета покупок готов к работе.", reply_markup=menu(message.from_user.id == OWNER_ID))
+
+@router.message(F.text == "Добавить покупку")
+async def purchase_start(message: Message, state: FSMContext):
+    await ensure_employee(message)
+    if not SHOP_API_KEY:
+        await message.answer("API магазина пока не настроен владельцем бота.")
+        return
+    headers = {"Authorization": f"Bearer {SHOP_API_KEY}"}
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(f"{SHOP_API_URL}/positions", timeout=20) as response:
+                data = await response.json()
+    except Exception:
+        await message.answer("Магазин временно недоступен. Попробуйте позже.")
+        return
+    positions = [p for p in data.get("positions", []) if p.get("available", 0) > 0]
+    if not positions:
+        await message.answer("Доступных товаров сейчас нет.")
+        return
+    await state.update_data(positions={str(p["position_id"]): p for p in positions})
+    await state.update_data(all_positions=positions)
+    await state.set_state(PurchaseForm.position)
+    await message.answer("Выберите тип товара:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Женские", callback_data="shop_gender:f"), InlineKeyboardButton(text="Мужские", callback_data="shop_gender:m")],
+    ]))
+
+def category_match(title: str, category: str) -> Optional[str]:
+    t = title.upper()
+    if "[ЖЕН]" in t:
+        gender = "f"
+    elif "[МУЖ]" in t:
+        gender = "m"
+    else:
+        return None
+    if "СНГ" in t:
+        region = "cis"
+    elif "EU" in t or any(country in t for country in ("GERMANY", "FRANCE", "ITALY", "SPAIN", "POLAND", "NETHERLANDS", "🇩🇪", "🇫🇷", "🇮🇹", "🇪🇸", "🇵🇱", "🇳🇱")):
+        region = "eu"
+    else:
+        region = "other"
+    return f"{gender}_{region}"
+
+@router.callback_query(F.data.startswith("shop_gender:"))
+async def gender_button(callback: CallbackQuery, state: FSMContext):
+    gender = callback.data.split(":", 1)[1]
+    await state.update_data(selected_gender=gender)
+    await callback.message.edit_text("Выберите регион:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="СНГ", callback_data=f"shop_region:{gender}_cis"), InlineKeyboardButton(text="EU", callback_data=f"shop_region:{gender}_eu")],
+        [InlineKeyboardButton(text="Другие", callback_data=f"shop_region:{gender}_other")],
+    ]))
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("shop_region:"))
+async def region_button(callback: CallbackQuery, state: FSMContext):
+    selected = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    positions = [p for p in data.get("all_positions", []) if p.get("available", 0) > 0 and category_match(p.get("title", ""), p.get("category", "")) == selected]
+    if not positions:
+        await callback.answer("В этой категории товаров пока нет.", show_alert=True)
+        return
+    await state.update_data(positions={str(p["position_id"]): p for p in positions})
+    buttons = [[InlineKeyboardButton(text=f"{p['title'][:38]} — {p['price']} USDT · Остаток: {p['available']}", callback_data=f"shop_pos:{p['position_id']}")] for p in positions]
+    await callback.message.edit_text("Выберите товар:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("shop_pos:"))
+async def purchase_position_button(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    position_id = callback.data.split(":", 1)[1]
+    position = data.get("positions", {}).get(position_id)
+    if not position:
+        await callback.answer("Товар устарел. Откройте каталог заново.", show_alert=True)
+        return
+    await state.update_data(position=position)
+    await state.set_state(PurchaseForm.quantity)
+    await callback.message.edit_text(f"Вы выбрали: {position['title']}\nЦена: {position['price']} USDT\n\nВведите количество от 1 до {min(1000, position['available'])}:")
+    await callback.answer()
+
+@router.message(PurchaseForm.position)
+async def purchase_position(message: Message, state: FSMContext):
+    await message.answer("Пожалуйста, выберите товар кнопкой выше.")
+
+@router.message(PurchaseForm.quantity)
+async def purchase_quantity(message: Message, state: FSMContext):
+    try:
+        quantity = int(message.text.strip())
+        data = await state.get_data()
+        if quantity < 1 or quantity > min(1000, data["position"]["available"]): raise ValueError
+    except ValueError:
+        await message.answer("Введите корректное количество:")
+        return
+    await state.update_data(quantity=quantity)
+    position = data["position"]
+    if position["category"] == "tg":
+        await state.set_state(PurchaseForm.format)
+        await message.answer("Выберите формат:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="TData + Session", callback_data="shop_fmt:both")],
+            [InlineKeyboardButton(text="Только Session", callback_data="shop_fmt:session")],
+            [InlineKeyboardButton(text="Только TData", callback_data="shop_fmt:tdata")],
+        ]))
+    else:
+        await finish_purchase(message, state, "")
+
+@router.callback_query(F.data.startswith("shop_fmt:"))
+async def purchase_format_button(callback: CallbackQuery, state: FSMContext):
+    fmt = callback.data.split(":", 1)[1]
+    await callback.message.edit_text("Формат выбран. Оформляю покупку...")
+    await callback.answer()
+    await finish_purchase(callback.message, state, fmt)
+
+@router.message(PurchaseForm.format)
+async def purchase_format(message: Message, state: FSMContext):
+    fmt = message.text.strip().lower()
+    if fmt not in {"both", "session", "tdata"}:
+        await message.answer("Выберите формат кнопкой выше.")
+        return
+    await finish_purchase(message, state, fmt)
+
+async def finish_purchase(message: Message, state: FSMContext, fmt: str):
+    data = await state.get_data()
+    position, quantity = data["position"], data["quantity"]
+    request_id = str(uuid.uuid4())
+    body = {"position_id": position["position_id"], "quantity": quantity, "buyer": f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name, "request_id": request_id}
+    if fmt: body["format"] = fmt
+    headers = {"Authorization": f"Bearer {SHOP_API_KEY}"}
+    await message.answer("Оформляю покупку...")
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.post(f"{SHOP_API_URL}/purchase", json=body, timeout=90) as response:
+                result = await response.json()
+            if not result.get("success"):
+                await message.answer(result.get("message", "Покупка не выполнена.")); await state.clear(); return
+            order = result["order"]
+            for _ in range(20):
+                if result.get("status") != "processing": break
+                await asyncio.sleep(15)
+                async with session.get(f"{SHOP_API_URL}/orders/{order['order_id']}") as response:
+                    result = await response.json(); order = result.get("order", order)
+            if result.get("status") != "completed":
+                await message.answer("Покупка оплачена, но товар пока не готов. Обратитесь к владельцу."); await state.clear(); return
+            cloud_db.table("purchases").insert({"employee_id": message.from_user.id, "title": order.get("title", position["title"]), "amount": order.get("total", position["price"] * quantity), "comment": f"order_id={order['order_id']}", "status": "completed", "created_at": datetime.now().isoformat()}).execute()
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+                for file_info in order.get("files", []):
+                    async with session.get("http://46.224.165.101" + file_info["url"]) as response:
+                        content = await response.read()
+                    bundle.writestr(f"order_{order['order_id']}/{file_info['filename']}", content)
+            archive.seek(0)
+            if order.get("files"):
+                archive_bytes = archive.read()
+                archive_name = f"order_{order['order_id']}.zip"
+                await message.bot.send_document(message.chat.id, BufferedInputFile(archive_bytes, filename=archive_name))
+                if OWNER_ID and OWNER_ID != message.from_user.id:
+                    owner_text = (
+                        "Новая покупка сотрудника\n"
+                        f"Сотрудник: {message.from_user.full_name}"
+                        f" (@{message.from_user.username})" if message.from_user.username else
+                        f"Сотрудник: {message.from_user.full_name}"
+                    )
+                    owner_text += (
+                        f"\nТовар: {order.get('title', position['title'])}"
+                        f"\nКоличество: {order.get('quantity', quantity)}"
+                        f"\nСумма: {order.get('total', position['price'] * quantity):.2f} USDT"
+                        f"\nЗаказ: №{order['order_id']}"
+                    )
+                    await message.bot.send_message(OWNER_ID, owner_text)
+                    await message.bot.send_document(OWNER_ID, BufferedInputFile(archive_bytes, filename=archive_name))
+            await message.answer(f"Покупка успешно завершена. Заказ №{order['order_id']}")
+    except Exception:
+        await message.answer("Не удалось связаться с магазином. Повторите попытку позже.")
+    await state.clear()
+
+@router.message(F.text == "Мои расходы")
+async def my_expenses(message: Message):
+    rows = cloud_db.table("purchases").select("title,amount,created_at").eq("employee_id", message.from_user.id).order("created_at", desc=True).limit(20).execute().data
+    if not rows:
+        await message.answer("Покупок пока нет.")
+        return
+    total = sum(float(row["amount"]) for row in rows)
+    text = [f"Ваши последние покупки (итого: {total:.2f}):"]
+    text += [f"• {row['title']} — {float(row['amount']):.2f} ({row['created_at'][:10]})" for row in rows]
+    await message.answer("\n".join(text))
+
+@router.message(F.text == "Отчет владельца")
+async def owner_report(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    employees = cloud_db.table("employees").select("telegram_id,full_name,username").execute().data
+    purchases = cloud_db.table("purchases").select("employee_id,amount").execute().data
+    totals = {}
+    counts = {}
+    for purchase in purchases:
+        employee_id = purchase["employee_id"]
+        totals[employee_id] = totals.get(employee_id, 0) + float(purchase["amount"])
+        counts[employee_id] = counts.get(employee_id, 0) + 1
+    rows = [(e["full_name"], e.get("username"), totals.get(e["telegram_id"], 0), counts.get(e["telegram_id"], 0)) for e in employees]
+    rows.sort(key=lambda row: row[2], reverse=True)
+    if not rows:
+        await message.answer("Сотрудников пока нет.")
+        return
+    total = sum(row[2] for row in rows)
+    text = [f"Отчет по сотрудникам\nОбщий расход: {total:.2f}\n"]
+    for name, username, amount, count in rows:
+        label = f"@{username}" if username else name
+        text.append(f"• {label}: {amount:.2f} — покупок: {count}")
+    await message.answer("\n".join(text))
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    await init_db()
+    bot = Bot(TOKEN)
+    dp = Dispatcher()
+    dp.include_router(router)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
