@@ -4,6 +4,7 @@ import os
 import uuid
 import io
 import zipfile
+import json
 from typing import Optional
 from datetime import datetime, timezone
 
@@ -98,6 +99,22 @@ def complete_purchase(reservation_id: str, employee_id: int, title: str, amount:
         "p_created_at": datetime.now(timezone.utc).isoformat(),
     }).execute()
     return result.data
+
+def create_purchase_request(employee_id: int, employee_name: str, buyer: str, position: dict, quantity: int, fmt: str):
+    request_id = str(uuid.uuid4())
+    cloud_db.table("purchase_requests").insert({
+        "id": request_id, "employee_id": employee_id, "employee_name": employee_name,
+        "buyer": buyer, "position": position, "quantity": quantity, "format": fmt,
+    }).execute()
+    return request_id
+
+def claim_purchase_request(request_id: str):
+    result = cloud_db.rpc("claim_purchase_request", {"p_request_id": request_id}).execute()
+    return result.data or {}
+
+def reject_purchase_request(request_id: str):
+    result = cloud_db.rpc("reject_purchase_request", {"p_request_id": request_id}).execute()
+    return result.data or {}
 
 @router.message(CommandStart())
 async def start(message: Message):
@@ -213,7 +230,7 @@ async def purchase_quantity(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("shop_fmt:"))
 async def purchase_format_button(callback: CallbackQuery, state: FSMContext):
     fmt = callback.data.split(":", 1)[1]
-    await callback.message.edit_text("Формат выбран. Оформляю покупку...")
+    await callback.message.edit_text("Формат выбран. Отправляю заявку владельцу на подтверждение оплаты...")
     await callback.answer()
     await finish_purchase(callback.message, state, fmt)
 
@@ -228,30 +245,39 @@ async def purchase_format(message: Message, state: FSMContext):
 async def finish_purchase(message: Message, state: FSMContext, fmt: str):
     data = await state.get_data()
     position, quantity = data["position"], data["quantity"]
+    buyer = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
     try:
-        reservation = reserve_purchase_limit(message.from_user.id, quantity)
+        request_id = create_purchase_request(message.from_user.id, message.from_user.full_name, buyer, position, quantity, fmt)
+        if OWNER_ID:
+            owner_text = (f"Заявка на оплату\nСотрудник: {message.from_user.full_name}"
+                          f"\nТовар: {position['title']}\nКоличество: {quantity} шт."
+                          f"\nСумма: {float(position['price']) * quantity:.2f} USDT")
+            buttons = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Подтвердить оплату", callback_data=f"purchase_approve:{request_id}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"purchase_reject:{request_id}"),
+            ]])
+            await message.bot.send_message(OWNER_ID, owner_text, reply_markup=buttons)
+        await message.answer("Заявка отправлена владельцу. Покупка будет выполнена только после его подтверждения.")
     except Exception:
-        await message.answer("Не удалось проверить недельный лимит. Попробуйте позже.")
-        await state.clear()
-        return
-    if not reservation.get("success"):
-        await message.answer(reservation.get("message", "Превышен недельный лимит покупок."))
-        await state.clear()
-        return
-    reservation_id = reservation["reservation_id"]
-    remaining = int(reservation.get("remaining", 0))
-    request_id = str(uuid.uuid4())
-    body = {"position_id": position["position_id"], "quantity": quantity, "buyer": f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name, "request_id": request_id}
-    if fmt: body["format"] = fmt
-    headers = {"Authorization": f"Bearer {SHOP_API_KEY}"}
-    await message.answer(f"Оформляю покупку... Остаток лимита после этой покупки: {remaining} шт.")
+        await message.answer("Не удалось отправить заявку владельцу. Попробуйте позже.")
+    await state.clear()
+
+async def execute_approved_purchase(bot: Bot, request: dict):
+    employee_id = int(request["employee_id"]); position = request["position"]
+    quantity = int(request["quantity"]); fmt = request.get("format", "")
     try:
+        reservation = reserve_purchase_limit(employee_id, quantity)
+        if not reservation.get("success"):
+            await bot.send_message(employee_id, reservation.get("message", "Превышен недельный лимит покупок.")); return
+        reservation_id = reservation["reservation_id"]
+        body = {"position_id": position["position_id"], "quantity": quantity, "buyer": request["buyer"], "request_id": str(request["id"])}
+        if fmt: body["format"] = fmt
+        headers = {"Authorization": f"Bearer {SHOP_API_KEY}"}
+        await bot.send_message(employee_id, f"Оплата подтверждена владельцем. Оформляю покупку... Остаток лимита: {reservation.get('remaining', 0)} шт.")
         async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.post(f"{SHOP_API_URL}/purchase", json=body, timeout=90) as response:
-                result = await response.json()
+            async with session.post(f"{SHOP_API_URL}/purchase", json=body, timeout=90) as response: result = await response.json()
             if not result.get("success"):
-                release_purchase_limit(reservation_id)
-                await message.answer(result.get("message", "Покупка не выполнена.")); await state.clear(); return
+                release_purchase_limit(reservation_id); await bot.send_message(employee_id, result.get("message", "Покупка не выполнена.")); return
             order = result["order"]
             for _ in range(20):
                 if result.get("status") != "processing": break
@@ -259,43 +285,40 @@ async def finish_purchase(message: Message, state: FSMContext, fmt: str):
                 async with session.get(f"{SHOP_API_URL}/orders/{order['order_id']}") as response:
                     result = await response.json(); order = result.get("order", order)
             if result.get("status") != "completed":
-                release_purchase_limit(reservation_id)
-                await message.answer("Покупка оплачена, но товар пока не готов. Обратитесь к владельцу."); await state.clear(); return
-            complete_purchase(reservation_id, message.from_user.id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
+                release_purchase_limit(reservation_id); await bot.send_message(employee_id, "Оплата прошла, но товар пока не готов. Обратитесь к владельцу."); return
+            complete_purchase(reservation_id, employee_id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
                 for file_info in order.get("files", []):
-                    async with session.get("http://46.224.165.101" + file_info["url"]) as response:
-                        content = await response.read()
-                    bundle.writestr(f"order_{order['order_id']}/{file_info['filename']}", content)
-            archive.seek(0)
+                    async with session.get("http://46.224.165.101" + file_info["url"]) as response: bundle.writestr(f"order_{order['order_id']}/{file_info['filename']}", await response.read())
             if order.get("files"):
-                archive_bytes = archive.read()
-                archive_name = f"order_{order['order_id']}.zip"
-                await message.bot.send_document(message.chat.id, BufferedInputFile(archive_bytes, filename=archive_name))
-                if OWNER_ID and OWNER_ID != message.from_user.id:
-                    owner_text = (
-                        "Новая покупка сотрудника\n"
-                        f"Сотрудник: {message.from_user.full_name}"
-                        f" (@{message.from_user.username})" if message.from_user.username else
-                        f"Сотрудник: {message.from_user.full_name}"
-                    )
-                    owner_text += (
-                        f"\nТовар: {order.get('title', position['title'])}"
-                        f"\nКоличество: {order.get('quantity', quantity)}"
-                        f"\nСумма: {order.get('total', position['price'] * quantity):.2f} USDT"
-                        f"\nЗаказ: №{order['order_id']}"
-                    )
-                    await message.bot.send_message(OWNER_ID, owner_text)
-                    await message.bot.send_document(OWNER_ID, BufferedInputFile(archive_bytes, filename=archive_name))
-            await message.answer(f"Покупка успешно завершена. Заказ №{order['order_id']}")
+                archive.seek(0); archive_bytes = archive.read(); archive_name = f"order_{order['order_id']}.zip"
+                await bot.send_document(employee_id, BufferedInputFile(archive_bytes, filename=archive_name))
+                await bot.send_message(OWNER_ID, f"Покупка подтверждена и выполнена\nСотрудник: {request['employee_name']}\nТовар: {order.get('title', position['title'])}\nКоличество: {quantity} шт.\nЗаказ: №{order['order_id']}")
+                await bot.send_document(OWNER_ID, BufferedInputFile(archive_bytes, filename=archive_name))
+            await bot.send_message(employee_id, f"Покупка успешно завершена. Заказ №{order['order_id']}")
     except Exception:
-        try:
-            release_purchase_limit(reservation_id)
-        except Exception:
-            logging.exception("Failed to release purchase reservation %s", reservation_id)
-        await message.answer("Не удалось связаться с магазином. Повторите попытку позже.")
-    await state.clear()
+        try: release_purchase_limit(reservation_id)
+        except Exception: pass
+        await bot.send_message(employee_id, "Не удалось связаться с магазином. Повторите попытку позже.")
+
+@router.callback_query(F.data.startswith("purchase_approve:"))
+async def purchase_approve(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID: await callback.answer("Недоступно", show_alert=True); return
+    request = claim_purchase_request(callback.data.split(":", 1)[1])
+    if not request.get("success"): await callback.answer(request.get("message", "Заявка уже обработана."), show_alert=True); return
+    await callback.message.edit_text(callback.message.text + "\n\n✅ Оплата подтверждена. Выполняю...")
+    await callback.answer("Оплата подтверждена")
+    await execute_approved_purchase(callback.message.bot, request["request"])
+
+@router.callback_query(F.data.startswith("purchase_reject:"))
+async def purchase_reject(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID: await callback.answer("Недоступно", show_alert=True); return
+    result = reject_purchase_request(callback.data.split(":", 1)[1])
+    if not result.get("success"): await callback.answer(result.get("message", "Заявка уже обработана."), show_alert=True); return
+    await callback.message.edit_text(callback.message.text + "\n\n❌ Оплата отклонена.")
+    await callback.message.bot.send_message(result["employee_id"], "Владелец отклонил оплату покупки.")
+    await callback.answer("Заявка отклонена")
 
 @router.message(F.text == "Мои расходы")
 async def my_expenses(message: Message):
