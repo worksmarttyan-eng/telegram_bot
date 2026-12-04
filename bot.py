@@ -5,7 +5,7 @@ import uuid
 import io
 import zipfile
 from typing import Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 
 import aiosqlite
 import aiohttp
@@ -16,6 +16,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 from dotenv import load_dotenv
 from supabase import create_client
+from quota import PURCHASE_WEEK_TIMEZONE, WEEKLY_PURCHASE_LIMIT, current_week_start
 
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
@@ -73,6 +74,30 @@ async def ensure_employee(message: Message):
     existing = cloud_db.table("employees").select("telegram_id").eq("telegram_id", u.id).execute().data
     if not existing:
         cloud_db.table("employees").insert({"telegram_id": u.id, "username": u.username, "full_name": u.full_name, "joined_at": datetime.now().isoformat()}).execute()
+
+def reserve_purchase_limit(employee_id: int, quantity: int):
+    result = cloud_db.rpc("reserve_purchase_limit", {
+        "p_employee_id": employee_id,
+        "p_quantity": quantity,
+        "p_week_start": current_week_start(),
+        "p_limit": WEEKLY_PURCHASE_LIMIT,
+    }).execute()
+    return (result.data or {})
+
+def release_purchase_limit(reservation_id: str):
+    cloud_db.rpc("release_purchase_limit", {"p_reservation_id": reservation_id}).execute()
+
+def complete_purchase(reservation_id: str, employee_id: int, title: str, amount: float, comment: str, status: str = "completed"):
+    result = cloud_db.rpc("complete_purchase", {
+        "p_reservation_id": reservation_id,
+        "p_employee_id": employee_id,
+        "p_title": title,
+        "p_amount": amount,
+        "p_comment": comment,
+        "p_status": status,
+        "p_created_at": datetime.now(timezone.utc).isoformat(),
+    }).execute()
+    return result.data
 
 @router.message(CommandStart())
 async def start(message: Message):
@@ -203,16 +228,29 @@ async def purchase_format(message: Message, state: FSMContext):
 async def finish_purchase(message: Message, state: FSMContext, fmt: str):
     data = await state.get_data()
     position, quantity = data["position"], data["quantity"]
+    try:
+        reservation = reserve_purchase_limit(message.from_user.id, quantity)
+    except Exception:
+        await message.answer("Не удалось проверить недельный лимит. Попробуйте позже.")
+        await state.clear()
+        return
+    if not reservation.get("success"):
+        await message.answer(reservation.get("message", "Превышен недельный лимит покупок."))
+        await state.clear()
+        return
+    reservation_id = reservation["reservation_id"]
+    remaining = int(reservation.get("remaining", 0))
     request_id = str(uuid.uuid4())
     body = {"position_id": position["position_id"], "quantity": quantity, "buyer": f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name, "request_id": request_id}
     if fmt: body["format"] = fmt
     headers = {"Authorization": f"Bearer {SHOP_API_KEY}"}
-    await message.answer("Оформляю покупку...")
+    await message.answer(f"Оформляю покупку... Остаток лимита после этой покупки: {remaining} шт.")
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
             async with session.post(f"{SHOP_API_URL}/purchase", json=body, timeout=90) as response:
                 result = await response.json()
             if not result.get("success"):
+                release_purchase_limit(reservation_id)
                 await message.answer(result.get("message", "Покупка не выполнена.")); await state.clear(); return
             order = result["order"]
             for _ in range(20):
@@ -221,8 +259,9 @@ async def finish_purchase(message: Message, state: FSMContext, fmt: str):
                 async with session.get(f"{SHOP_API_URL}/orders/{order['order_id']}") as response:
                     result = await response.json(); order = result.get("order", order)
             if result.get("status") != "completed":
+                release_purchase_limit(reservation_id)
                 await message.answer("Покупка оплачена, но товар пока не готов. Обратитесь к владельцу."); await state.clear(); return
-            cloud_db.table("purchases").insert({"employee_id": message.from_user.id, "title": order.get("title", position["title"]), "amount": order.get("total", position["price"] * quantity), "comment": f"order_id={order['order_id']}", "status": "completed", "created_at": datetime.now().isoformat()}).execute()
+            complete_purchase(reservation_id, message.from_user.id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
                 for file_info in order.get("files", []):
@@ -251,18 +290,22 @@ async def finish_purchase(message: Message, state: FSMContext, fmt: str):
                     await message.bot.send_document(OWNER_ID, BufferedInputFile(archive_bytes, filename=archive_name))
             await message.answer(f"Покупка успешно завершена. Заказ №{order['order_id']}")
     except Exception:
+        try:
+            release_purchase_limit(reservation_id)
+        except Exception:
+            logging.exception("Failed to release purchase reservation %s", reservation_id)
         await message.answer("Не удалось связаться с магазином. Повторите попытку позже.")
     await state.clear()
 
 @router.message(F.text == "Мои расходы")
 async def my_expenses(message: Message):
-    rows = cloud_db.table("purchases").select("title,amount,created_at").eq("employee_id", message.from_user.id).order("created_at", desc=True).limit(20).execute().data
+    rows = cloud_db.table("purchases").select("title,amount,quantity,created_at").eq("employee_id", message.from_user.id).order("created_at", desc=True).limit(20).execute().data
     if not rows:
         await message.answer("Покупок пока нет.")
         return
     total = sum(float(row["amount"]) for row in rows)
     text = [f"Ваши последние покупки (итого: {total:.2f}):"]
-    text += [f"• {row['title']} — {float(row['amount']):.2f} ({row['created_at'][:10]})" for row in rows]
+    text += [f"• {row['title']} — {int(row.get('quantity', 1))} шт. / {float(row['amount']):.2f} ({row['created_at'][:10]})" for row in rows]
     await message.answer("\n".join(text))
 
 @router.message(F.text == "Отчет владельца")
