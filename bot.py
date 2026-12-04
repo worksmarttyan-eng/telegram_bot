@@ -102,18 +102,20 @@ def complete_purchase(reservation_id: str, employee_id: int, title: str, amount:
 
 def create_purchase_request(employee_id: int, employee_name: str, buyer: str, position: dict, quantity: int, fmt: str):
     request_id = str(uuid.uuid4())
-    cloud_db.table("purchase_requests").insert({
-        "id": request_id, "employee_id": employee_id, "employee_name": employee_name,
-        "buyer": buyer, "position": position, "quantity": quantity, "format": fmt,
+    result = cloud_db.rpc("create_purchase_request", {
+        "p_request_id": request_id, "p_employee_id": employee_id, "p_employee_name": employee_name,
+        "p_buyer": buyer, "p_position": position, "p_quantity": quantity, "p_format": fmt,
     }).execute()
+    if not (result.data or {}).get("success"):
+        raise RuntimeError("purchase request was not created")
     return request_id
 
 def claim_purchase_request(request_id: str):
-    result = cloud_db.rpc("claim_purchase_request", {"p_request_id": request_id}).execute()
+    result = cloud_db.rpc("claim_purchase_request", {"p_request_id": request_id, "p_owner_id": OWNER_ID}).execute()
     return result.data or {}
 
 def reject_purchase_request(request_id: str):
-    result = cloud_db.rpc("reject_purchase_request", {"p_request_id": request_id}).execute()
+    result = cloud_db.rpc("reject_purchase_request", {"p_request_id": request_id, "p_owner_id": OWNER_ID}).execute()
     return result.data or {}
 
 @router.message(CommandStart())
