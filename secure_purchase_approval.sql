@@ -6,9 +6,12 @@ create table if not exists public.purchase_requests (
     position jsonb not null,
     quantity integer not null check (quantity > 0),
     format text not null default '',
-    status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+    status text not null default 'pending' check (status in ('pending', 'approved', 'rejected', 'paid')),
     created_at timestamptz not null default now()
 );
+
+alter table public.purchase_requests drop constraint if exists purchase_requests_status_check;
+alter table public.purchase_requests add constraint purchase_requests_status_check check (status in ('pending', 'approved', 'rejected', 'paid'));
 
 create table if not exists public.purchase_bot_settings (
     key text primary key,
@@ -57,3 +60,18 @@ $$;
 grant execute on function public.create_purchase_request(uuid,bigint,text,text,jsonb,integer,text) to anon, authenticated, service_role;
 grant execute on function public.claim_purchase_request(uuid,bigint) to anon, authenticated, service_role;
 grant execute on function public.reject_purchase_request(uuid,bigint) to anon, authenticated, service_role;
+
+create or replace function public.complete_manual_subscription(p_request_id uuid, p_owner_id bigint)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare r purchase_requests; expected_owner bigint;
+begin
+    select owner_telegram_id into expected_owner from purchase_bot_settings where key = 'owner';
+    if p_owner_id is distinct from expected_owner then return jsonb_build_object('success', false, 'message', 'Недоступно.'); end if;
+    update purchase_requests set status = 'paid' where id = p_request_id and status = 'approved' returning * into r;
+    if not found then return jsonb_build_object('success', false, 'message', 'Заявка уже обработана.'); end if;
+    insert into purchases(employee_id, title, amount, quantity, comment, status, created_at)
+    values (r.employee_id, 'Подписка на софт', 35, 1, 'manual BSC USDT wallet=' || (r.position->>'wallet'), 'completed', now());
+    return jsonb_build_object('success', true, 'employee_id', r.employee_id);
+end;
+$$;
+grant execute on function public.complete_manual_subscription(uuid,bigint) to anon, authenticated, service_role;

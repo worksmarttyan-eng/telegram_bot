@@ -41,12 +41,39 @@ class PurchaseForm(StatesGroup):
     amount = State()
     quantity = State()
     format = State()
+    subscription_wallet = State()
 
 def menu(is_owner=False):
-    rows = [[KeyboardButton(text="Добавить покупку")]]
+    rows = [[KeyboardButton(text="Добавить покупку"), KeyboardButton(text="Оплата подписки")]]
     if is_owner:
         rows.append([KeyboardButton(text="Общая статистика расходов")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+@router.message(F.text == "Оплата подписки")
+async def subscription_start(message: Message, state: FSMContext):
+    await ensure_employee(message)
+    await state.set_state(PurchaseForm.subscription_wallet)
+    await message.answer("Введите BSC-кошелёк для оплаты подписки. Сумма фиксированная: 35 USDT.")
+
+@router.message(PurchaseForm.subscription_wallet)
+async def subscription_wallet(message: Message, state: FSMContext):
+    wallet = message.text.strip()
+    if not (wallet.startswith("0x") and len(wallet) == 42):
+        await message.answer("Введите корректный BSC-кошелёк: адрес должен начинаться с 0x и содержать 42 символа.")
+        return
+    position = {"kind": "subscription", "title": "Подписка на софт", "wallet": wallet, "price": 35, "network": "BSC", "currency": "USDT"}
+    buyer = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
+    try:
+        request_id = create_purchase_request(message.from_user.id, message.from_user.full_name, buyer, position, 1, "subscription")
+        buttons = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Подтвердить заявку", callback_data=f"purchase_approve:{request_id}"),
+            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"purchase_reject:{request_id}"),
+        ]])
+        await message.bot.send_message(OWNER_ID, f"Заявка на оплату подписки\nСотрудник: {message.from_user.full_name}\nСеть: BSC\nКошелёк: {wallet}\nСумма: 35 USDT\n\nПосле подтверждения переведите сумму вручную и нажмите «Оплата отправлена».", reply_markup=buttons)
+        await message.answer("Заявка отправлена владельцу. Перевод будет выполнен вручную после подтверждения.")
+    except Exception:
+        await message.answer("Не удалось отправить заявку владельцу. Попробуйте позже.")
+    await state.clear()
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -267,6 +294,13 @@ async def finish_purchase(message: Message, state: FSMContext, fmt: str):
 async def execute_approved_purchase(bot: Bot, request: dict):
     employee_id = int(request["employee_id"]); position = request["position"]
     quantity = int(request["quantity"]); fmt = request.get("format", "")
+    if position.get("kind") == "subscription":
+        paid_button = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Оплата отправлена", callback_data=f"subscription_paid:{request['id']}")
+        ]])
+        await bot.send_message(employee_id, "Владелец подтвердил заявку. Ожидайте ручной перевод 35 USDT на указанный BSC-кошелёк.")
+        await bot.send_message(OWNER_ID, f"Переведите вручную 35 USDT в сети BSC на кошелёк:\n{position['wallet']}\n\nПосле перевода нажмите кнопку ниже.", reply_markup=paid_button)
+        return
     try:
         reservation = reserve_purchase_limit(employee_id, quantity)
         if not reservation.get("success"):
@@ -321,6 +355,19 @@ async def purchase_reject(callback: CallbackQuery):
     await callback.message.edit_text(callback.message.text + "\n\n❌ Оплата отклонена.")
     await callback.message.bot.send_message(result["employee_id"], "Владелец отклонил оплату покупки.")
     await callback.answer("Заявка отклонена")
+
+@router.callback_query(F.data.startswith("subscription_paid:"))
+async def subscription_paid(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("Недоступно", show_alert=True)
+        return
+    result = cloud_db.rpc("complete_manual_subscription", {"p_request_id": callback.data.split(":", 1)[1], "p_owner_id": OWNER_ID}).execute().data or {}
+    if not result.get("success"):
+        await callback.answer(result.get("message", "Заявка уже обработана."), show_alert=True)
+        return
+    await callback.message.edit_text(callback.message.text + "\n\n✅ Оплата отмечена как отправленная.")
+    await callback.message.bot.send_message(result["employee_id"], "Оплата подписки отправлена владельцем вручную в сети BSC. Сумма: 35 USDT.")
+    await callback.answer("Оплата отмечена")
 
 @router.message(F.text == "Мои расходы")
 async def my_expenses(message: Message):
