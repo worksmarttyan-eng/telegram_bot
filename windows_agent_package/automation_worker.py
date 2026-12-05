@@ -165,9 +165,13 @@ def import_file(window, path: Path):
     edits = dialog.descendants(control_type="Edit")
     if edits:
         filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-        filename_edit.click_input()
-        filename_edit.type_keys("^a")
-        filename_edit.type_keys(str(path), with_spaces=True)
+        # pywinauto's type_keys is ignored by this dialog in some remote
+        # desktop sessions. Click the actual field and send plain characters
+        # through pyautogui; the path is deliberately ASCII on Windows.
+        rect = filename_edit.rectangle()
+        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.write(str(path), interval=0.01)
     else:
         pyautogui.hotkey("alt", "n")
         pyperclip.copy(str(path))
