@@ -127,7 +127,7 @@ def account_list(window):
 
 def context_action(window, list_control, title: str):
     list_control.click_input()
-    pyautogui.rightClick()
+    list_control.right_click_input()
     time.sleep(0.5)
     for popup in Desktop(backend="uia").windows(class_name="#32768"):
         for item in popup.descendants(control_type="MenuItem"):
