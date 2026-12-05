@@ -116,9 +116,13 @@ def import_file(window, path: Path):
     add_item = find_menu_item("Добавить аккаунты")
     if add_item is None:
         raise RuntimeError("Пункт «Добавить аккаунты» не найден")
-    add_item.click_input()
+    add_item.hover_input()
     time.sleep(0.5)
-    file_item = find_menu_item_contains(("файл", "file"))
+    file_item = find_menu_item_candidates(
+        "Из файла для ВК Толкер",
+        "Из файла для VK Talker",
+        "ВК Толкер",
+    )
     if file_item is None:
         raise RuntimeError("В подменю «Добавить аккаунты» не найден выбор файла")
     file_item.click_input()
@@ -154,6 +158,31 @@ def find_menu_item_contains(words):
                 for item in popup.descendants(control_type="MenuItem"):
                     label = item.window_text().strip().lower()
                     if any(word in label for word in words):
+                        return item
+        except Exception:
+            continue
+    return None
+
+
+def find_menu_item_candidates(*candidates):
+    normalized = [candidate.strip().lower() for candidate in candidates]
+    # Prefer the exact VK Talker file importer.
+    for backend in ("uia", "win32"):
+        try:
+            for popup in Desktop(backend=backend).windows():
+                for item in popup.descendants(control_type="MenuItem"):
+                    label = item.window_text().strip().lower()
+                    if any(candidate == label for candidate in normalized):
+                        return item
+        except Exception:
+            continue
+    # Some versions append a shortcut or ellipsis to the label.
+    for backend in ("uia", "win32"):
+        try:
+            for popup in Desktop(backend=backend).windows():
+                for item in popup.descendants(control_type="MenuItem"):
+                    label = item.window_text().strip().lower()
+                    if "файл" in label and ("толкер" in label or "talker" in label):
                         return item
         except Exception:
             continue
