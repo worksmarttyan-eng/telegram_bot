@@ -148,7 +148,12 @@ class QueueClient:
         cutoff = (datetime.now().astimezone() - timedelta(minutes=30)).isoformat()
         response = requests.get(
             f"{self.base}/automation_orders",
-            params={"select": "id", "processing_status": "eq.processing", "started_at": f"lt.{cutoff}"},
+            params={
+                "select": "id",
+                "processing_status": "eq.processing",
+                "delivery_status": "eq.not_sent",
+                "started_at": f"lt.{cutoff}",
+            },
             headers=self.headers,
             timeout=30,
         )
