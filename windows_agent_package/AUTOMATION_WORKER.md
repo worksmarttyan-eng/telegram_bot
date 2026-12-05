@@ -41,3 +41,11 @@ py -3.13 .\automation_worker.py --force-order ID_ЗАКАЗА --file "C:\пут�
 ```powershell
 py -3.13 .\automation_worker.py --force-order ID_ЗАКАЗА --file "C:\путь\к\файлу.txt" --run-task
 ```
+
+Если конкретный Windows-диалог не позволяет агенту выбрать файл
+автоматически, используйте ручную помощь. Агент откроет правильное меню и
+будет ждать, пока вы выберете файл и нажмёте «Открыть»:
+
+```powershell
+py -3.13 .\automation_worker.py --force-order ID_ЗАКАЗА --file "C:\путь\к\файлу.txt" --manual-file --run-task
+```

@@ -131,7 +131,7 @@ def select_task(window, task_name: str):
     time.sleep(1)
 
 
-def import_file(window, path: Path):
+def import_file(window, path: Path, manual_file: bool = False):
     started = time.monotonic()
     logging.info("Импорт: начинаю выбор файла %s", path.name)
     rows = account_list(window)
@@ -175,6 +175,26 @@ def import_file(window, path: Path):
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
+    if manual_file:
+        logging.info("Импорт: выберите %s вручную и нажмите «Открыть»", path.name)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            still_open = False
+            for backend in ("uia", "win32"):
+                try:
+                    if Desktop(backend=backend).windows(title_re=r".*(Выберите файл|Choose File).*"):
+                        still_open = True
+                        break
+                except Exception:
+                    continue
+            if not still_open:
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("Ожидание ручного выбора файла истекло")
+        time.sleep(1)
+        logging.info("Импорт: ручной выбор файла завершён (%.1f с)", time.monotonic() - started)
+        return
     edits = dialog.descendants(class_name="Edit")
     if not edits:
         edits = dialog.descendants(control_type="Edit")
@@ -382,7 +402,7 @@ def send_document(token: str, chat_id: int, path: Path):
     response.raise_for_status()
 
 
-def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str, local_files=None):
+def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str, local_files=None, manual_file: bool = False):
     order_id = order["id"]
     employee_id = int(order["employee_id"])
     client.update(order_id, {"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()})
@@ -397,7 +417,7 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
         window = main_window()
         select_task(window, binding["task_name"])
         for path in paths:
-            import_file(window, path)
+            import_file(window, path, manual_file=manual_file)
         if not run_task:
             client.update(order_id, {
                 "processing_status": "needs_review",
@@ -467,6 +487,7 @@ def main():
     parser = argparse.ArgumentParser(description="Очередь файлов для VKAccountsManager")
     parser.add_argument("--once", action="store_true", help="обработать одно задание и завершиться")
     parser.add_argument("--run-task", action="store_true", help="зарезервировано для подтверждённого автозапуска")
+    parser.add_argument("--manual-file", action="store_true", help="после открытия диалога выбрать файл вручную")
     parser.add_argument("--force-order", help="принудительно обработать конкретную заявку")
     parser.add_argument("--collect-order", help="скопировать готовый результат и отправить его сотруднику")
     parser.add_argument("--file", action="append", dest="local_files", help="локальный файл для --force-order; можно указать несколько")
@@ -484,7 +505,7 @@ def main():
             raise RuntimeError(f"Заявка не найдена: {args.force_order}")
         if not args.local_files:
             raise RuntimeError("Для --force-order укажите хотя бы один --file")
-        process_one(client, order, args.inbox, args.run_task, token, args.local_files)
+        process_one(client, order, args.inbox, args.run_task, token, args.local_files, args.manual_file)
         return
     if args.collect_order:
         order = client.order(args.collect_order)
@@ -502,7 +523,7 @@ def main():
             order = client.next_order()
             if order:
                 if client.claim(order["id"]):
-                    process_one(client, order, args.inbox, args.run_task, token)
+                    process_one(client, order, args.inbox, args.run_task, token, manual_file=args.manual_file)
                 else:
                     logging.info("Заявка уже обрабатывается другим агентом: %s", order["id"])
             else:
