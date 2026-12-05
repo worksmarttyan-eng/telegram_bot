@@ -167,8 +167,9 @@ def import_file(window, path: Path):
         # Fallback when the dialog opens in a different folder. The native
         # filename field is already focused in this dialog.
         pyautogui.hotkey("alt", "n")
+        pyperclip.copy(str(path))
         pyautogui.hotkey("ctrl", "a")
-        pyautogui.write(str(path), interval=0.01)
+        pyautogui.hotkey("ctrl", "v")
         pyautogui.press("enter")
     if file_items:
         open_button = next(
