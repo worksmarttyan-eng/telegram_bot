@@ -75,6 +75,11 @@ with check (
     )
 );
 
+grant select on public.automation_settings to service_role;
+grant select on public.automation_task_bindings to service_role;
+grant select on public.automation_orders to service_role;
+grant update on public.automation_orders to service_role;
+
 create table if not exists public.automation_events (
     id bigserial primary key,
     order_id uuid references public.automation_orders(id) on delete cascade,
