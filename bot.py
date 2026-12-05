@@ -1057,14 +1057,28 @@ async def owner_report(message: Message):
         return
     employees = cloud_db.table("employees").select("telegram_id,full_name,username").execute().data
     purchases = cloud_db.table("purchases").select("employee_id,amount,quantity").eq("status", "completed").execute().data
+    automation_orders = server_rest_request(
+        "GET",
+        "automation_orders",
+        params={"select": "employee_id,ad_method,quantity", "limit": "1000"},
+    ) or []
     totals = {}
     counts = {}
     quantities = {}
+    method_orders = {}
+    method_quantities = {}
     for purchase in purchases:
         employee_id = purchase["employee_id"]
         totals[employee_id] = totals.get(employee_id, 0) + float(purchase["amount"])
         counts[employee_id] = counts.get(employee_id, 0) + 1
         quantities[employee_id] = quantities.get(employee_id, 0) + int(purchase.get("quantity") or 1)
+    for order in automation_orders:
+        method = order.get("ad_method")
+        if method not in {"1.0", "2.0"}:
+            continue
+        employee_id = order["employee_id"]
+        method_orders.setdefault(employee_id, {"1.0": 0, "2.0": 0})[method] += 1
+        method_quantities.setdefault(employee_id, {"1.0": 0, "2.0": 0})[method] += int(order.get("quantity") or 0)
     rows = [
         (
             e["full_name"],
@@ -1072,6 +1086,8 @@ async def owner_report(message: Message):
             totals.get(e["telegram_id"], 0),
             counts.get(e["telegram_id"], 0),
             quantities.get(e["telegram_id"], 0),
+            method_orders.get(e["telegram_id"], {"1.0": 0, "2.0": 0}),
+            method_quantities.get(e["telegram_id"], {"1.0": 0, "2.0": 0}),
         )
         for e in employees
     ]
@@ -1081,9 +1097,25 @@ async def owner_report(message: Message):
         return
     total = sum(row[2] for row in rows)
     text = [f"Отчет по сотрудникам\nОбщий расход: {total:.2f}\n"]
-    for name, username, amount, count, quantity in rows:
+    total_method_orders = {"1.0": 0, "2.0": 0}
+    total_method_quantities = {"1.0": 0, "2.0": 0}
+    for name, username, amount, count, quantity, employee_method_orders, employee_method_quantities in rows:
         label = f"@{username}" if username else name
-        text.append(f"• {label}: {amount:.2f} — покупок: {count}, количество: {quantity} шт.")
+        for method in ("1.0", "2.0"):
+            total_method_orders[method] += employee_method_orders[method]
+            total_method_quantities[method] += employee_method_quantities[method]
+        text.append(
+            f"• {label}: {amount:.2f} — покупок: {count}, количество: {quantity} шт.\n"
+            f"  Реклама 1.0: {employee_method_orders['1.0']} покупок / "
+            f"{employee_method_quantities['1.0']} шт.; "
+            f"2.0: {employee_method_orders['2.0']} покупок / "
+            f"{employee_method_quantities['2.0']} шт."
+        )
+    text.append(
+        "\nИтого по методам рекламы:\n"
+        f"• 1.0: {total_method_orders['1.0']} покупок / {total_method_quantities['1.0']} шт.\n"
+        f"• 2.0: {total_method_orders['2.0']} покупок / {total_method_quantities['2.0']} шт."
+    )
     await message.answer("\n".join(text))
 
 async def main():
