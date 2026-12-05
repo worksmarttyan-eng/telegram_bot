@@ -481,13 +481,16 @@ def copy_result(window) -> str:
     return result
 
 
-def download_sources(order: dict, inbox: Path):
+def download_sources(order: dict, inbox: Path, shop_api_key: str):
     target = inbox / str(order["id"])
     target.mkdir(parents=True, exist_ok=True)
+    if not shop_api_key:
+        raise RuntimeError("SHOP_API_KEY не задан: невозможно скачать исходный файл заказа")
+    headers = {"Authorization": f"Bearer {shop_api_key}"}
     paths = []
     for item in order.get("source_files") or []:
         filename = Path(item.get("filename", "source.txt")).name
-        response = requests.get(item["url"], timeout=120)
+        response = requests.get(item["url"], headers=headers, timeout=120)
         response.raise_for_status()
         path = target / filename
         path.write_bytes(response.content)
@@ -522,7 +525,16 @@ def send_document(token: str, chat_id: int, path: Path):
     response.raise_for_status()
 
 
-def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str, local_files=None, manual_file: bool = False):
+def process_one(
+    client: QueueClient,
+    order: dict,
+    inbox: Path,
+    run_task: bool,
+    telegram_token: str,
+    shop_api_key: str,
+    local_files=None,
+    manual_file: bool = False,
+):
     order_id = order["id"]
     employee_id = int(order["employee_id"])
     client.update(order_id, {"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()})
@@ -530,7 +542,7 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
         binding = client.binding(employee_id, order["ad_method"])
         if not binding:
             raise RuntimeError(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
-        paths = [Path(path) for path in local_files] if local_files else download_sources(order, inbox)
+        paths = [Path(path) for path in local_files] if local_files else download_sources(order, inbox, shop_api_key)
         for path in paths:
             if not path.is_file():
                 raise RuntimeError(f"Локальный файл не найден: {path}")
@@ -641,13 +653,14 @@ def main():
     key = os.environ["SUPABASE_SERVICE_KEY"]
     client = QueueClient(url, key)
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    shop_api_key = os.getenv("SHOP_API_KEY", "").strip().strip('"').strip("'")
     if args.force_order:
         order = client.order(args.force_order)
         if not order:
             raise RuntimeError(f"Заявка не найдена: {args.force_order}")
         if not args.local_files:
             raise RuntimeError("Для --force-order укажите хотя бы один --file")
-        process_one(client, order, args.inbox, args.run_task, token, args.local_files, args.manual_file)
+        process_one(client, order, args.inbox, args.run_task, token, shop_api_key, args.local_files, args.manual_file)
         return
     if args.collect_order:
         order = client.order(args.collect_order)
@@ -665,7 +678,7 @@ def main():
             order = client.next_order()
             if order:
                 if client.claim(order["id"]):
-                    process_one(client, order, args.inbox, args.run_task, token, manual_file=args.manual_file)
+                    process_one(client, order, args.inbox, args.run_task, token, shop_api_key, manual_file=args.manual_file)
                 else:
                     logging.info("Заявка уже обрабатывается другим агентом: %s", order["id"])
             else:
