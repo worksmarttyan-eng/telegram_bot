@@ -110,6 +110,7 @@ def select_task(window, task_name: str):
 
 def import_file(window, path: Path):
     rows = account_list(window)
+    before_count = len(rows.descendants(control_type="ListItem"))
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
@@ -132,14 +133,28 @@ def import_file(window, path: Path):
         pyperclip.copy(str(path))
         pyautogui.hotkey("ctrl", "a")
         pyautogui.hotkey("ctrl", "v")
-        pyautogui.press("enter")
     else:
         # Fallback for the native dialog when UIA exposes no Edit control.
         pyautogui.hotkey("alt", "n")
         pyperclip.copy(str(path))
         pyautogui.hotkey("ctrl", "v")
+    open_button = None
+    for button in dialog.descendants(control_type="Button"):
+        if button.window_text().strip().lower() in {"открыть", "open"}:
+            open_button = button
+            break
+    if open_button is not None:
+        open_button.click_input()
+    else:
         pyautogui.press("enter")
     time.sleep(1)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        after_count = len(rows.descendants(control_type="ListItem"))
+        if after_count > before_count:
+            return
+        time.sleep(0.5)
+    raise RuntimeError("Файл выбран, но аккаунты не появились в таблице VKAccountsManager")
 
 
 def find_menu_item(title: str):
