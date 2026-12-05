@@ -52,6 +52,7 @@ def menu(is_owner=False):
 @router.message(F.text == "Оплата подписки")
 async def subscription_start(message: Message, state: FSMContext):
     await ensure_employee(message)
+    await state.clear()
     await state.set_state(PurchaseForm.subscription_wallet)
     await message.answer("Введите BSC-кошелёк для оплаты подписки. Сумма фиксированная: 35 USDT.")
 
@@ -146,12 +147,14 @@ def reject_purchase_request(request_id: str):
     return result.data or {}
 
 @router.message(CommandStart())
-async def start(message: Message):
+async def start(message: Message, state: FSMContext):
+    await state.clear()
     await ensure_employee(message)
     await message.answer(f"Здравствуйте, {message.from_user.full_name}! Бот учета покупок готов к работе.", reply_markup=menu(message.from_user.id == OWNER_ID))
 
 @router.message(F.text == "Добавить покупку")
 async def purchase_start(message: Message, state: FSMContext):
+    await state.clear()
     await ensure_employee(message)
     if not SHOP_API_KEY:
         await message.answer("API магазина пока не настроен владельцем бота.")
