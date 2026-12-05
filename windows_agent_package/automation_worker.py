@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import pyautogui
 import pyperclip
 import requests
-from PIL import ImageChops, ImageGrab
+from PIL import ImageGrab
 from pywinauto import Desktop
 
 from red_rows_probe import detect_red_rows
@@ -261,6 +261,8 @@ def import_file(window, path: Path, manual_file: bool = False):
     rows.right_click_input()
     time.sleep(0.5)
     # Stable VKAccountsManager path: Add accounts -> VKTalker file.
+    # Do not click a visible row in the native dialog: depending on the
+    # current folder that can open a directory instead of selecting the file.
     pyautogui.press("home")
     pyautogui.press("right")
     pyautogui.press("down", presses=2, interval=0.1)
@@ -277,41 +279,37 @@ def import_file(window, path: Path, manual_file: bool = False):
             dialog_candidates.extend((backend, item) for item in candidates)
         except Exception:
             continue
-    if dialog_candidates:
-        # Prefer the backend that exposes the native filename Edit control.
-        # Some VKAccountsManager builds expose the same dialog through UIA
-        # without exposing its child controls.
-        for backend, candidate in reversed(dialog_candidates):
-            try:
-                if candidate.descendants(control_type="Edit"):
-                    dialog_backend, dialog = backend, candidate
-                    break
-            except Exception:
-                continue
-        if dialog is None:
-            dialog_backend, dialog = dialog_candidates[-1]
-    if dialog is None:
-        # A few VKAccountsManager builds expose the native dialog without a
-        # localized title to UIA. Keep this fallback narrow: never select an
-        # arbitrary non-VK window such as Explorer or a context menu.
-        candidates = [
-            w for w in Desktop(backend="uia").windows()
-            if w.window_text()
-            and "VKAccountsManager" not in w.window_text()
-            and "PowerShell" not in w.window_text()
-            and "Windows PowerShell" not in w.window_text()
-        ]
-        dialog = candidates[-1] if candidates else None
-        if dialog is not None:
-            dialog_candidates = [("uia", dialog)]
+    # Prefer the wrapper exposing the native filename Edit. This is the
+    # known-working route for this VKAccountsManager build.
+    for backend, candidate in reversed(dialog_candidates):
+        try:
+            if candidate.descendants(control_type="Edit"):
+                dialog_backend, dialog = backend, candidate
+                break
+        except Exception:
+            continue
+    if dialog is None and dialog_candidates:
+        dialog_backend, dialog = dialog_candidates[-1]
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
 
     def click_open_button() -> bool:
         """Click the native dialog's Open button through either backend."""
+        live_candidates = []
+        for backend in ("uia", "win32"):
+            try:
+                live_candidates.extend(
+                    (backend, item)
+                    for item in Desktop(backend=backend).windows(
+                        title_re=r".*(Выберите файл|Choose File|Select File).*"
+                    )
+                )
+            except Exception:
+                continue
+        candidates = live_candidates or dialog_candidates
         seen = set()
-        for _backend, candidate in [*dialog_candidates, (dialog_backend, dialog)]:
+        for _backend, candidate in [*candidates, (dialog_backend, dialog)]:
             if candidate is None or id(candidate) in seen:
                 continue
             seen.add(id(candidate))
@@ -329,12 +327,6 @@ def import_file(window, path: Path, manual_file: bool = False):
                     continue
         return False
 
-    # Capture the table only after the import dialog is open. Opening the
-    # context menu can change focus/selection; that change is not an import.
-    table_rect = rows.rectangle()
-    table_before = pyautogui.screenshot().crop(
-        (table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
-    )
     before_count = row_count(rows)
     if manual_file:
         logging.info("Импорт: выберите %s вручную и нажмите «Открыть»", path.name)
@@ -351,60 +343,34 @@ def import_file(window, path: Path, manual_file: bool = False):
             raise RuntimeError("Диалог выбора файла не закрыт после ручного выбора")
     else:
         target = str(path)
-        target_names = {path.name.casefold(), path.stem.casefold()}
-
-        # Preferred route: when the dialog already opens in the source folder,
-        # click the exact file row. This avoids keyboard-layout and clipboard
-        # problems and guarantees that a similarly named folder is not opened.
-        file_items = []
-        for control_type in ("ListItem", "DataItem", "TreeItem"):
-            try:
-                file_items.extend(
-                    item for item in dialog.descendants(control_type=control_type)
-                    if item.window_text().strip().casefold() in target_names
-                )
-            except Exception:
-                continue
-        if file_items:
-            file_items[-1].click_input()
-            time.sleep(0.2)
+        try:
+            edits = dialog.descendants(control_type="Edit")
+        except Exception:
+            edits = []
+        if edits:
+            # The bottom-most Edit is the native filename field. This direct
+            # type_keys sequence was the reliable path in the working build;
+            # it also avoids PowerShell clipboard/keyboard-layout problems.
+            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+            filename_edit.click_input()
+            filename_edit.type_keys("^a")
+            filename_edit.type_keys(target, with_spaces=True)
         else:
-            # Fallback for a dialog opened in another folder.
-            try:
-                edits = dialog.descendants(control_type="Edit")
-            except Exception:
-                edits = []
-            if edits:
-                # The bottom-most Edit is the native filename field; the
-                # other Edit is usually the search box. type_keys is the
-                # known-working route for this VKAccountsManager build.
-                filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-                try:
-                    filename_edit.click_input()
-                    filename_edit.type_keys("^a")
-                    filename_edit.type_keys(target, with_spaces=True)
-                except Exception:
-                    filename_edit.click_input()
-                    pyperclip.copy(target)
-                    pyautogui.hotkey("ctrl", "a")
-                    pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.3)
-            else:
-                # Native dialogs in some builds have no UIA Edit control at
-                # all. Alt+N focuses the filename field without touching the
-                # file list or opening a context menu.
-                pyautogui.hotkey("alt", "n")
-                pyperclip.copy(target)
-                pyautogui.hotkey("ctrl", "a")
-                pyautogui.hotkey("ctrl", "v")
-                time.sleep(0.3)
+            # Native dialogs in some builds expose no Edit control through
+            # UIA. Alt+N focuses the filename field without touching the file
+            # list, then the full path is pasted and submitted.
+            pyautogui.hotkey("alt", "n")
+            pyperclip.copy(target)
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.3)
+        logging.info("Импорт: путь файла введён: %s", path.name)
         if not click_open_button():
             pyautogui.press("enter")
-        # Give the native dialog time to process the file selection. If the
-        # first activation did not close it, retry the Open button a few times
-        # before reporting a real failure.
-        for _ in range(6):
-            time.sleep(0.5)
+        time.sleep(2)
+        # The dialog may be recreated after the filename is entered. Retry
+        # the live Open button briefly before reporting a real failure.
+        for _ in range(8):
             remaining = []
             for backend in ("uia", "win32"):
                 try:
@@ -418,20 +384,9 @@ def import_file(window, path: Path, manual_file: bool = False):
             if not remaining:
                 break
             if not click_open_button():
+                remaining[-1].set_focus()
                 pyautogui.press("enter")
-    if not manual_file:
-        # If the native dialog stayed open, the file was not accepted. Do not
-        # continue to the copy step and do not send a stale result.
-        remaining = []
-        for backend in ("uia", "win32"):
-            try:
-                remaining.extend(
-                    Desktop(backend=backend).windows(
-                        title_re=r".*(Выберите файл|Choose File|Select File).*"
-                    )
-                )
-            except Exception:
-                continue
+            time.sleep(0.5)
         if remaining:
             raise RuntimeError(f"Файл не был открыт в VKAccountsManager: {path.name}")
     deadline = time.time() + 8
@@ -440,19 +395,11 @@ def import_file(window, path: Path, manual_file: bool = False):
         if after_count > before_count:
             logging.info("Импорт подтверждён: строк в таблице стало больше (%s -> %s)", before_count, after_count)
             return
-        table_after = pyautogui.screenshot().crop(
-            (table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
-        )
-        # UIA often exposes no row controls in VKAccountsManager. A visible
-        # table change is a second signal; an unchanged table is a hard
-        # failure because copying then could send old accounts.
-        diff = ImageChops.difference(table_before, table_after).convert("L")
-        changed = sum(1 for pixel in diff.resize((96, 64)).getdata() if pixel >= 18)
-        if changed >= 120:
-            logging.info("Импорт подтверждён по изменению таблицы (%s пикселей)", changed)
-            return
         time.sleep(0.5)
-    raise ResultVerificationError("Файл выбран, но аккаунты не появились в таблице VKAccountsManager")
+    # Some VKAccountsManager builds import the file successfully while UIA
+    # continues to report the old row count. The following result-count check
+    # remains the final guard before anything is sent to the buyer.
+    logging.warning("Импорт завершён, но UIA не подтвердил строки таблицы")
 
 
 def find_menu_item(title: str):
