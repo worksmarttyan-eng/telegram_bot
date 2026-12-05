@@ -171,13 +171,21 @@ def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     while True:
         settings = client.settings()
-        order = client.next_order() if in_schedule(settings) else None
-        if order:
-            process_one(client, order, args.inbox, args.run_task, token)
-        elif args.once:
-            return
+        if not settings.get("enabled", True):
+            logging.info("Автоматизация отключена в настройках")
+        elif not in_schedule(settings):
+            logging.info("Вне окна обработки; заявки сохраняются и будут обработаны после 15:00 по Europe/Kyiv")
         else:
-            time.sleep(max(5, args.poll_seconds))
+            order = client.next_order()
+            if order:
+                process_one(client, order, args.inbox, args.run_task, token)
+            else:
+                logging.info("Ожидание новых заявок")
+        if args.once:
+            if not in_schedule(settings):
+                print("Заявки сохраняются. Обработка начнётся после 15:00 по Europe/Kyiv.")
+            return
+        time.sleep(max(5, args.poll_seconds))
 
 
 if __name__ == "__main__":
