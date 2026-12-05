@@ -132,6 +132,8 @@ def select_task(window, task_name: str):
 
 
 def import_file(window, path: Path):
+    started = time.monotonic()
+    logging.info("Импорт: начинаю выбор файла %s", path.name)
     rows = account_list(window)
     def row_count(control):
         # Different VKAccountsManager builds expose table rows as ListItem,
@@ -165,6 +167,7 @@ def import_file(window, path: Path):
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
     time.sleep(0.8)
+    logging.info("Импорт: меню выбора файла открыто (%.1f с)", time.monotonic() - started)
     dialogs = [w for w in Desktop(backend="uia").windows() if w.window_text() and "VKAccountsManager" not in w.window_text()]
     dialog = dialogs[-1] if dialogs else None
     if dialog is None:
@@ -178,8 +181,10 @@ def import_file(window, path: Path):
         if item.window_text().strip().lower() in names
     ]
     if file_items:
+        logging.info("Импорт: файл найден в списке диалога")
         file_items[-1].click_input()
     else:
+        logging.info("Импорт: файл в списке не найден, ввожу полный путь")
         # Fallback when the dialog opens in a different folder.
         edits = dialog.descendants(control_type="Edit")
         if edits:
@@ -205,6 +210,7 @@ def import_file(window, path: Path):
         open_button.click_input()
     else:
         pyautogui.press("enter")
+    logging.info("Импорт: нажато «Открыть» (%.1f с)", time.monotonic() - started)
     # Give the importer time to read the file, but never poll a stale dialog
     # wrapper.  The next loop checks the actual table contents.
     time.sleep(2)
@@ -212,6 +218,7 @@ def import_file(window, path: Path):
     while time.time() < deadline:
         after_count = row_count(account_list(window))
         if after_count > before_count:
+            logging.info("Импорт: строки обнаружены (%.1f с)", time.monotonic() - started)
             return
         time.sleep(0.5)
     # Some VKAccountsManager builds virtualize the table and expose no stable
