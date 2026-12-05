@@ -165,25 +165,29 @@ def import_file(window, path: Path):
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
-    # The dialog is native. Select the bottom-most Edit control because the
-    # other Edit is usually the Search box, then type into the actual
-    # filename field. This avoids the unreliable clipboard/Alt+N route.
-    dialog.set_focus()
-    edits = dialog.descendants(control_type="Edit")
-    if edits:
-        filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-        # pywinauto's type_keys is ignored by this dialog in some remote
-        # desktop sessions. Click the actual field and send plain characters
-        # through pyautogui; the path is deliberately ASCII on Windows.
-        rect = filename_edit.rectangle()
-        pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.write(str(path), interval=0.01)
+    # Prefer selecting the visible file item. This avoids keyboard-layout and
+    # clipboard issues in the remote desktop file dialog.
+    names = {path.name.lower(), path.stem.lower()}
+    file_items = [
+        item for item in dialog.descendants()
+        if item.window_text().strip().lower() in names
+    ]
+    if file_items:
+        file_items[-1].click_input()
     else:
-        pyautogui.hotkey("alt", "n")
-        pyperclip.copy(str(path))
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.hotkey("ctrl", "v")
+        # Fallback when the dialog opens in a different folder.
+        edits = dialog.descendants(control_type="Edit")
+        if edits:
+            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+            rect = filename_edit.rectangle()
+            pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.write(str(path), interval=0.01)
+        else:
+            pyautogui.hotkey("alt", "n")
+            pyperclip.copy(str(path))
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.hotkey("ctrl", "v")
     open_button = next(
         (
             button
