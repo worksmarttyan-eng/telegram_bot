@@ -26,6 +26,7 @@ KYIV = ZoneInfo("Europe/Kyiv")
 
 class QueueClient:
     def __init__(self, url: str, key: str):
+        key = key.strip().strip('"').strip("'")
         self.base = url.rstrip("/") + "/rest/v1"
         self.headers = {
             "apikey": key,
