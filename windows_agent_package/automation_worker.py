@@ -113,23 +113,12 @@ def import_file(window, path: Path):
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
-    add_item = None
-    for popup in Desktop(backend="uia").windows(class_name="#32768"):
-        for item in popup.descendants(control_type="MenuItem"):
-            if item.window_text().strip() == "Добавить аккаунты":
-                add_item = item
-                break
+    add_item = find_menu_item("Добавить аккаунты")
     if add_item is None:
         raise RuntimeError("Пункт «Добавить аккаунты» не найден")
     add_item.click_input()
     time.sleep(0.5)
-    file_item = None
-    for popup in Desktop(backend="uia").windows(class_name="#32768"):
-        for item in popup.descendants(control_type="MenuItem"):
-            label = item.window_text().strip().lower()
-            if "файл" in label or "file" in label:
-                file_item = item
-                break
+    file_item = find_menu_item_contains(("файл", "file"))
     if file_item is None:
         raise RuntimeError("В подменю «Добавить аккаунты» не найден выбор файла")
     file_item.click_input()
@@ -144,6 +133,31 @@ def import_file(window, path: Path):
     edits[-1].set_edit_text(str(path))
     pyautogui.press("enter")
     time.sleep(1)
+
+
+def find_menu_item(title: str):
+    for backend in ("uia", "win32"):
+        try:
+            for popup in Desktop(backend=backend).windows():
+                for item in popup.descendants(control_type="MenuItem"):
+                    if item.window_text().strip() == title:
+                        return item
+        except Exception:
+            continue
+    return None
+
+
+def find_menu_item_contains(words):
+    for backend in ("uia", "win32"):
+        try:
+            for popup in Desktop(backend=backend).windows():
+                for item in popup.descendants(control_type="MenuItem"):
+                    label = item.window_text().strip().lower()
+                    if any(word in label for word in words):
+                        return item
+        except Exception:
+            continue
+    return None
 
 
 def account_list(window):
