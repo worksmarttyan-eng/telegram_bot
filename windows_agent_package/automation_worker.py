@@ -113,19 +113,13 @@ def import_file(window, path: Path):
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
-    add_item = find_menu_item("Добавить аккаунты")
-    if add_item is None:
-        raise RuntimeError("Пункт «Добавить аккаунты» не найден")
-    add_item.hover_input()
-    time.sleep(0.5)
-    file_item = find_menu_item_candidates(
-        "Из файла для ВК Толкер",
-        "Из файла для VK Talker",
-        "ВК Толкер",
-    )
-    if file_item is None:
-        raise RuntimeError("В подменю «Добавить аккаунты» не найден выбор файла")
-    file_item.click_input()
+    # The application exposes this custom menu inconsistently to UIA/win32.
+    # Its visible order is stable: Add accounts -> third submenu item is
+    # "Из файла для VKTalker-VKAccountsManager".
+    pyautogui.press("home")
+    pyautogui.press("right")
+    pyautogui.press("down", presses=2, interval=0.1)
+    pyautogui.press("enter")
     time.sleep(0.8)
     dialogs = [w for w in Desktop(backend="uia").windows() if w.window_text() and "VKAccountsManager" not in w.window_text()]
     dialog = dialogs[-1] if dialogs else None
