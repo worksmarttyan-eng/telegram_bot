@@ -340,6 +340,14 @@ def notify(token: str, chat_id: int, text: str):
     requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=30).raise_for_status()
 
 
+def notify_owner(token: str, text: str):
+    owner_value = os.getenv("TELEGRAM_OWNER_ID") or os.getenv("OWNER_ID")
+    if not owner_value:
+        logging.warning("OWNER_ID не задан; уведомление владельцу не отправлено")
+        return
+    notify(token, int(owner_value), text)
+
+
 def send_document(token: str, chat_id: int, path: Path):
     with path.open("rb") as stream:
         response = requests.post(
@@ -389,6 +397,10 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
             "error_message": None,
         })
         notify(telegram_token, employee_id, "Обработанный файл из VKAccountsManager отправлен в Telegram.")
+        notify_owner(
+            telegram_token,
+            f"Обработанный файл отправлен сотруднику. Заказ: {order_id}; сотрудник: {employee_id}.",
+        )
     except Exception as exc:
         logging.exception("Ошибка заказа %s", order_id)
         client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})
@@ -419,6 +431,10 @@ def collect_result(client: QueueClient, order: dict, inbox: Path, telegram_token
             "error_message": None,
         })
         notify(telegram_token, employee_id, "Обработанный файл из VKAccountsManager отправлен в Telegram.")
+        notify_owner(
+            telegram_token,
+            f"Обработанный файл отправлен сотруднику. Заказ: {order_id}; сотрудник: {employee_id}.",
+        )
     except Exception as exc:
         logging.exception("Ошибка выдачи результата %s", order_id)
         client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})

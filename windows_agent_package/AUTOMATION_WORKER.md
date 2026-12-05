@@ -13,7 +13,11 @@
 $env:SUPABASE_URL = "https://<project>.supabase.co"
 $env:SUPABASE_SERVICE_KEY = "<service-role-key>"
 $env:TELEGRAM_BOT_TOKEN = "<bot-token>"
+$env:OWNER_ID = "<owner-telegram-id>"
 ```
+
+После успешной выдачи результата агент отправляет файл сотруднику и отдельное
+уведомление владельцу. `OWNER_ID` можно заменить на `TELEGRAM_OWNER_ID`.
 
 Установка и тест одного задания:
 
