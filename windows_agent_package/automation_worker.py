@@ -1067,6 +1067,11 @@ def main():
         action="store_true",
         help="выбрать задание и только проверить красные строки, без удаления и импорта",
     )
+    parser.add_argument(
+        "--delete-red-rows-test",
+        action="store_true",
+        help="тестово удалить красные строки после ручного подтверждения, без импорта",
+    )
     parser.add_argument("--collect-order", help="скопировать готовый результат и отправить его сотруднику")
     parser.add_argument("--file", action="append", dest="local_files", help="локальный файл для --force-order; можно указать несколько")
     parser.add_argument("--poll-seconds", type=int, default=30)
@@ -1105,6 +1110,26 @@ def main():
             window = main_window()
             select_task(window, binding["task_name"])
             probe_red_rows(window)
+            return
+        if args.delete_red_rows_test:
+            binding = client.binding(int(order["employee_id"]), order["ad_method"])
+            if not binding:
+                raise RuntimeError(
+                    f"Не найдена активная привязка для {order['employee_id']}/{order['ad_method']}"
+                )
+            window = main_window()
+            select_task(window, binding["task_name"])
+            _, groups = red_row_groups_in_task(window)
+            logging.info("Перед тестовым удалением найдено красных строк: %s", len(groups))
+            if not groups:
+                logging.info("Красных строк нет; удаление не требуется")
+                return
+            answer = input("Введите DELETE для удаления найденных красных строк (иначе отмена): ").strip()
+            if answer != "DELETE":
+                logging.info("Тестовое удаление отменено; изменения не выполнены")
+                return
+            deleted = delete_red_rows(window)
+            logging.info("Тестовое удаление завершено: удалено красных строк: %s", deleted)
             return
         if not args.local_files and not order.get("source_files"):
             raise RuntimeError("Для --force-order укажите --file или сохранённый исходный файл в заказе")
