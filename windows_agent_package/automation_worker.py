@@ -63,6 +63,17 @@ class QueueClient:
         response.raise_for_status()
         return (response.json() or [None])[0]
 
+    def claim(self, order_id: str) -> bool:
+        response = requests.patch(
+            f"{self.base}/automation_orders",
+            params={"id": f"eq.{order_id}", "processing_status": "eq.waiting_schedule"},
+            headers={**self.headers, "Prefer": "return=representation"},
+            json={"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()},
+            timeout=30,
+        )
+        response.raise_for_status()
+        return bool(response.json())
+
     def binding(self, employee_id: int, ad_method: str):
         params = {"select": "*", "employee_id": f"eq.{employee_id}", "ad_method": f"eq.{ad_method}", "active": "eq.true", "limit": "1"}
         response = requests.get(f"{self.base}/automation_task_bindings", params=params, headers=self.headers, timeout=30)
@@ -218,6 +229,14 @@ def context_action(window, list_control, title: str):
     list_control.click_input()
     list_control.right_click_input()
     time.sleep(0.5)
+    if title == "Скопировать аккаунты в буфер обмена":
+        # The custom popup is not exposed consistently to UIA. Its visible
+        # order is stable and this item is the fifth entry.
+        pyautogui.press("home")
+        pyautogui.press("down", presses=4, interval=0.1)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        return
     for popup in Desktop(backend="uia").windows(class_name="#32768"):
         for item in popup.descendants(control_type="MenuItem"):
             if item.window_text().strip() == title:
@@ -402,7 +421,10 @@ def main():
         else:
             order = client.next_order()
             if order:
-                process_one(client, order, args.inbox, args.run_task, token)
+                if client.claim(order["id"]):
+                    process_one(client, order, args.inbox, args.run_task, token)
+                else:
+                    logging.info("Заявка уже обрабатывается другим агентом: %s", order["id"])
             else:
                 logging.info("Ожидание новых заявок")
         if args.once:

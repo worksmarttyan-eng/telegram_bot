@@ -365,14 +365,10 @@ async def execute_approved_purchase(bot: Bot, request: dict):
             if result.get("status") != "completed":
                 release_purchase_limit(reservation_id); await bot.send_message(employee_id, "Оплата прошла, но товар пока не готов. Обратитесь к владельцу."); return
             complete_purchase(reservation_id, employee_id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
-            delivered_files = []
-            source_files = []
-            for file_info in order.get("files", []):
-                file_url = "http://46.224.165.101" + file_info["url"]
-                async with session.get(file_url) as response:
-                    file_bytes = await response.read()
-                    delivered_files.append((file_info["filename"], file_bytes))
-                    source_files.append({"filename": file_info["filename"], "url": file_url})
+            source_files = [
+                {"filename": file_info["filename"], "url": "http://46.224.165.101" + file_info["url"]}
+                for file_info in order.get("files", [])
+            ]
             automation_order = None
             if position.get("ad_method"):
                 try:
@@ -381,6 +377,13 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                     )
                 except Exception:
                     logging.exception("Не удалось добавить покупку в очередь автоматизации")
+                    await bot.send_message(OWNER_ID, f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена.")
+            delivered_files = []
+            for file_info in order.get("files", []):
+                file_url = "http://46.224.165.101" + file_info["url"]
+                async with session.get(file_url) as response:
+                    response.raise_for_status()
+                    delivered_files.append((file_info["filename"], await response.read()))
             if delivered_files:
                 for filename, file_bytes in delivered_files:
                     await bot.send_document(employee_id, BufferedInputFile(file_bytes, filename=filename))

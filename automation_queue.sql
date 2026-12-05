@@ -50,6 +50,9 @@ create table if not exists public.automation_orders (
     delivered_at timestamptz
 );
 
+alter table public.automation_orders
+    add column if not exists source_files jsonb not null default '[]'::jsonb;
+
 create index if not exists automation_orders_status_idx
     on public.automation_orders (processing_status, created_at);
 create index if not exists automation_orders_employee_idx
@@ -59,6 +62,7 @@ create unique index if not exists automation_orders_request_uidx
     on public.automation_orders (purchase_request_id)
     where purchase_request_id is not null;
 
+drop policy if exists automation_orders_insert_approved_request on public.automation_orders;
 create policy automation_orders_insert_approved_request
 on public.automation_orders
 for insert
