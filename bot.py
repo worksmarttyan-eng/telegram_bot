@@ -144,6 +144,19 @@ def reject_purchase_request(request_id: str):
     result = cloud_db.rpc("reject_purchase_request", {"p_request_id": request_id, "p_owner_id": OWNER_ID}).execute()
     return result.data or {}
 
+def enqueue_automation_order(purchase_request_id: str, employee_id: int, ad_method: str, quantity: int):
+    if ad_method not in {"1.0", "2.0"}:
+        return None
+    result = cloud_db.table("automation_orders").insert({
+        "purchase_request_id": purchase_request_id,
+        "employee_id": employee_id,
+        "ad_method": ad_method,
+        "quantity": quantity,
+        "processing_status": "waiting_schedule",
+        "delivery_status": "not_sent",
+    }).execute()
+    return (result.data or [None])[0]
+
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
@@ -351,6 +364,12 @@ async def execute_approved_purchase(bot: Bot, request: dict):
             if result.get("status") != "completed":
                 release_purchase_limit(reservation_id); await bot.send_message(employee_id, "Оплата прошла, но товар пока не готов. Обратитесь к владельцу."); return
             complete_purchase(reservation_id, employee_id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
+            automation_order = None
+            if position.get("ad_method"):
+                try:
+                    automation_order = enqueue_automation_order(str(request["id"]), employee_id, position["ad_method"], quantity)
+                except Exception:
+                    logging.exception("Не удалось добавить покупку в очередь автоматизации")
             delivered_files = []
             for file_info in order.get("files", []):
                 async with session.get("http://46.224.165.101" + file_info["url"]) as response:
@@ -362,6 +381,8 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                 for filename, file_bytes in delivered_files:
                     await bot.send_document(OWNER_ID, BufferedInputFile(file_bytes, filename=filename))
             await bot.send_message(employee_id, f"Покупка успешно завершена. Заказ №{order['order_id']}")
+            if automation_order:
+                await bot.send_message(employee_id, "Файл также добавлен в очередь обработки VKAccountsManager. Обработка начнётся по расписанию.")
     except Exception:
         try: release_purchase_limit(reservation_id)
         except Exception: pass

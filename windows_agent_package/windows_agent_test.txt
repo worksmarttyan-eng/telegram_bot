@@ -1,0 +1,7 @@
+# БЕЗОПАСНЫЕ ТЕСТОВЫЕ ДАННЫЕ — реальные аккаунты, пароли, cookies и токены отсутствуют.
+# Формат: login:password:user-agent:profile-data
+100000000001:TEST_PASSWORD_01:Mozilla/5.0_(Windows_NT_10.0;_Win64;_x64):test_profile_01
+100000000002:TEST_PASSWORD_02:Mozilla/5.0_(Windows_NT_10.0;_Win64;_x64):test_profile_02
+100000000003:TEST_PASSWORD_03:Mozilla/5.0_(Windows_NT_10.0;_Win64;_x64):test_profile_03
+100000000004:TEST_PASSWORD_04:Mozilla/5.0_(Windows_NT_10.0;_Win64;_x64):test_profile_04
+
