@@ -138,72 +138,39 @@ def import_file(window, path: Path):
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
-    # The application exposes this custom menu inconsistently to UIA/win32.
-    # Its visible order is stable: Add accounts -> third submenu item is
-    # "Из файла для VKTalker-VKAccountsManager".
+    # This is the stable menu path confirmed for VKAccountsManager:
+    # Добавить аккаунты -> Из файла для VKTalker-VKAccountsManager.
     pyautogui.press("home")
     pyautogui.press("right")
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
     time.sleep(0.8)
     logging.info("Импорт: меню выбора файла открыто (%.1f с)", time.monotonic() - started)
-    dialog = None
-    for backend in ("win32", "uia"):
-        try:
-            candidates = Desktop(backend=backend).windows(title_re=r".*(Выберите файл|Choose File).*")
-            if candidates:
-                dialog = candidates[-1]
-                break
-        except Exception:
-            continue
-    if dialog is None:
-        dialogs = [w for w in Desktop(backend="uia").windows() if w.window_text() and "VKAccountsManager" not in w.window_text()]
-        dialog = dialogs[-1] if dialogs else None
+
+    dialogs = [
+        w for w in Desktop(backend="uia").windows()
+        if w.window_text() and "VKAccountsManager" not in w.window_text()
+    ]
+    dialog = dialogs[-1] if dialogs else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
-    # Prefer selecting the visible file item. This avoids keyboard-layout and
-    # clipboard issues in the remote desktop file dialog.
-    names = {path.name.lower(), path.stem.lower()}
-    selected_by_mouse = False
-    file_items = [
-        item for item in dialog.descendants()
-        if item.window_text().strip().lower() in names
-    ]
-    if file_items:
-        logging.info("Импорт: файл найден в списке диалога")
-        file_items[-1].click_input()
-    else:
-        logging.info("Импорт: файл не найден в списке, ввожу полный путь")
-        pyautogui.hotkey("alt", "n")
+    edits = dialog.descendants(control_type="Edit")
+    if edits:
+        # The last Edit is the native "Имя файла" field; the other one is
+        # the search box. This exact route worked with this application.
+        edits[-1].click_input()
         pyperclip.copy(str(path))
         pyautogui.hotkey("ctrl", "a")
         pyautogui.hotkey("ctrl", "v")
-    # Always click the native Open button. Enter is unreliable here because
-    # the filename field can keep keyboard focus without submitting the
-    # dialog.
-    if not selected_by_mouse:
-        open_button = next(
-            (
-                button
-                for button in dialog.descendants(control_type="Button")
-                if button.window_text().strip().lower() in {"открыть", "open"}
-            ),
-            None,
-        )
-        if open_button is not None:
-            open_button.click_input()
-        else:
-            rect = dialog.rectangle()
-            open_x = rect.left + int(rect.width() * 0.81)
-            open_y = rect.top + int(rect.height() * 0.94)
-            pyautogui.click(open_x, open_y)
-    logging.info("Импорт: нажато «Открыть» (%.1f с)", time.monotonic() - started)
-    # Give the importer time to read the file. UIA row counting is both slow
-    # and unreliable for this virtualized grid, so it must not delay the first
-    # action or block a confirmed file import.
-    time.sleep(3)
-    logging.info("Импорт: окно VKAccountsManager получило файл (%.1f с)", time.monotonic() - started)
+        pyautogui.press("enter")
+    else:
+        pyautogui.hotkey("alt", "n")
+        pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "v")
+        pyautogui.press("enter")
+    time.sleep(1)
+    logging.info("Импорт: файл передан VKAccountsManager (%.1f с)", time.monotonic() - started)
 
 
 def find_menu_item(title: str):
