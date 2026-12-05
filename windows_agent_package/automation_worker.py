@@ -273,7 +273,7 @@ def import_file(window, path: Path, manual_file: bool = False):
     # Shift+F10 opens VK Manager's context menu without selecting the old row
     # under the mouse pointer.
     pyautogui.hotkey("shift", "f10")
-    time.sleep(0.5)
+    time.sleep(0.25)
     # Stable VKAccountsManager path: Add accounts -> VKTalker file.
     # Do not click a visible row in the native dialog: depending on the
     # current folder that can open a directory instead of selecting the file.
@@ -281,7 +281,9 @@ def import_file(window, path: Path, manual_file: bool = False):
     pyautogui.press("right")
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
-    time.sleep(1.2)
+    # Dialog discovery below is event-driven; this small settle time avoids
+    # adding a fixed multi-second delay to every import.
+    time.sleep(0.35)
     try:
         app_pid = window.element_info.process_id
     except Exception:
@@ -521,14 +523,15 @@ def import_file(window, path: Path, manual_file: bool = False):
                     break
         if not path_set:
             raise RuntimeError("Не удалось точно заполнить поле имени файла")
-        time.sleep(0.3)
+        time.sleep(0.15)
         logging.info("Импорт: полный путь файла установлен: %s", path)
         if not click_open_button():
             pyautogui.press("enter")
-        time.sleep(2)
-        # The dialog may be recreated after the filename is entered. Retry
-        # the live Open button briefly before reporting a real failure.
-        for _ in range(8):
+        # The dialog may be recreated after the filename is entered. Poll
+        # until it closes instead of sleeping a fixed two seconds.
+        remaining = []
+        close_deadline = time.time() + 6
+        while time.time() < close_deadline:
             remaining = []
             for backend in ("uia", "win32"):
                 try:
@@ -545,7 +548,7 @@ def import_file(window, path: Path, manual_file: bool = False):
             if not click_open_button():
                 remaining[-1].set_focus()
                 pyautogui.press("enter")
-            time.sleep(0.5)
+            time.sleep(0.25)
         if remaining:
             raise RuntimeError(f"Файл не был открыт в VKAccountsManager: {path.name}")
     deadline = time.time() + 12
@@ -568,7 +571,7 @@ def import_file(window, path: Path, manual_file: bool = False):
         if changed >= 120:
             logging.info("Импорт подтверждён по изменению таблицы (%s пикселей)", changed)
             return
-        time.sleep(0.5)
+        time.sleep(0.25)
     raise ResultVerificationError(
         "Файл принят диалогом, но новые аккаунты не появились в таблице VKAccountsManager"
     )
@@ -695,14 +698,14 @@ def context_action(window, list_control, title: str):
     else:
         list_control.click_input()
         list_control.right_click_input()
-    time.sleep(0.5)
+    time.sleep(0.3)
     if title == "Скопировать аккаунты в буфер обмена":
         # The custom popup is not exposed consistently to UIA. Its visible
         # order is stable and this item is the fifth entry.
         pyautogui.press("home")
         pyautogui.press("down", presses=4, interval=0.1)
         pyautogui.press("enter")
-        time.sleep(0.8)
+        time.sleep(0.4)
         return
     if title == "Запустить задание с данного аккаунта":
         # This custom menu is not exposed consistently to UIA. Its stable
@@ -711,13 +714,13 @@ def context_action(window, list_control, title: str):
         pyautogui.press("home")
         pyautogui.press("down", presses=2, interval=0.1)
         pyautogui.press("enter")
-        time.sleep(0.8)
+        time.sleep(0.4)
         return
     for popup in Desktop(backend="uia").windows(class_name="#32768"):
         for item in popup.descendants(control_type="MenuItem"):
             if item.window_text().strip() == title:
                 item.click_input()
-                time.sleep(0.8)
+                time.sleep(0.4)
                 return
     raise RuntimeError(f"Пункт контекстного меню не найден: {title}")
 
@@ -833,7 +836,7 @@ def copy_result(window, expected_count: int | None = None) -> str:
             result = pyperclip.paste()
             if result.strip() and result != sentinel:
                 break
-            time.sleep(0.2)
+            time.sleep(0.1)
 
         lines = [line for line in result.splitlines() if line.strip()]
         lower_result = result.casefold()
@@ -856,7 +859,7 @@ def copy_result(window, expected_count: int | None = None) -> str:
             logging.warning(
                 "Буфер не содержит корректный результат VK Manager; повторяю копирование"
             )
-            time.sleep(0.5)
+            time.sleep(0.25)
     raise ResultVerificationError(
         "VKAccountsManager не подтвердил копирование аккаунтов: в буфере остались другие данные"
     )
