@@ -172,18 +172,27 @@ def import_file(window, path: Path, manual_file: bool = False):
         time.sleep(1)
         return
 
+    # First move the native dialog to the source file's parent directory.
+    # Without this step Windows can keep the last VKAccountsManager folder
+    # and resolve a same-named file from the wrong directory.
+    dialog.set_focus()
+    pyautogui.hotkey("alt", "d")
+    pyperclip.copy(str(path.parent))
+    pyautogui.hotkey("ctrl", "v")
+    pyautogui.press("enter")
+    time.sleep(0.8)
+
     # This is the input sequence from the known-working Windows build. The
-    # native dialog accepts type_keys reliably here; set_edit_text/clipboard
-    # verification can leave the field visually empty on this build.
+    # native dialog accepts type_keys reliably for the filename itself.
     edits = dialog.descendants(control_type="Edit")
     if edits:
         filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
         filename_edit.click_input()
         filename_edit.type_keys("^a")
-        filename_edit.type_keys(str(path), with_spaces=True)
+        filename_edit.type_keys(path.name, with_spaces=True)
     else:
         pyautogui.hotkey("alt", "n")
-        pyperclip.copy(str(path))
+        pyperclip.copy(path.name)
         pyautogui.hotkey("ctrl", "a")
         pyautogui.hotkey("ctrl", "v")
     open_button = next(
