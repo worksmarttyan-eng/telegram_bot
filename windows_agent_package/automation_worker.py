@@ -29,9 +29,12 @@ class QueueClient:
         self.base = url.rstrip("/") + "/rest/v1"
         self.headers = {
             "apikey": key,
-            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
+        # New Supabase sb_secret keys are API keys, not JWTs. Sending one as
+        # Authorization: Bearer causes the API gateway to return 403.
+        if not key.startswith("sb_"):
+            self.headers["Authorization"] = f"Bearer {key}"
 
     def settings(self):
         response = requests.get(f"{self.base}/automation_settings?select=*&limit=1", headers=self.headers, timeout=30)
