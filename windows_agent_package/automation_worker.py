@@ -674,34 +674,31 @@ def context_action(window, list_control, title: str):
     }
     if preserve_selection:
         point = blue_selected_row_point(window)
-        if point is not None:
-            pyautogui.rightClick(*point)
-        else:
-            selected = []
-            try:
-                selected = [item for item in list_control.descendants() if item.is_selected()]
-            except Exception:
-                pass
-            if not selected:
-                raise RuntimeError("Не найдены синие выделенные аккаунты")
-            selected[0].right_click_input()
+        selected = []
+        try:
+            selected = [item for item in list_control.descendants() if item.is_selected()]
+        except Exception:
+            pass
+        if point is None and not selected:
+            raise RuntimeError("Не найдены синие выделенные аккаунты")
+        # Right-clicking the grid can clear its blue multi-selection in some
+        # VK Manager builds. Shift+F10 opens the same context menu for the
+        # focused list without changing which rows are selected.
+        try:
+            if selected:
+                selected[0].set_focus()
+            else:
+                list_control.set_focus()
+        except Exception:
+            list_control.set_focus()
+        pyautogui.hotkey("shift", "f10")
     else:
         list_control.click_input()
         list_control.right_click_input()
     time.sleep(0.5)
     if title == "Скопировать аккаунты в буфер обмена":
-        # Prefer the real menu item when the popup exposes it. The keyboard
-        # fallback is kept for VK Manager builds whose custom popup is not
-        # exposed through UIA.
-        menu_item = find_menu_item(title)
-        if menu_item is not None:
-            try:
-                menu_item.click_input()
-                time.sleep(0.8)
-                return
-            except Exception:
-                pass
-        # The visible order is stable and this item is the fifth entry.
+        # The custom popup is not exposed consistently to UIA. Its visible
+        # order is stable and this item is the fifth entry.
         pyautogui.press("home")
         pyautogui.press("down", presses=4, interval=0.1)
         pyautogui.press("enter")
@@ -824,8 +821,8 @@ def delete_red_rows(window) -> int:
 def copy_result(window, expected_count: int | None = None) -> str:
     rows = account_list(window)
     # Never use Ctrl+A: it would replace the intended selection with the
-    # entire table.  context_action right-clicks a visibly blue row and keeps
-    # the existing multi-selection intact.
+    # entire table. context_action opens the menu without changing the
+    # existing blue multi-selection.
     sentinel = f"__VK_AUTOMATION_CLIPBOARD_SENTINEL__{time.time_ns()}"
     for attempt in range(2):
         pyperclip.copy(sentinel)
@@ -847,7 +844,7 @@ def copy_result(window, expected_count: int | None = None) -> str:
             "powershell",
             "ps c:\\",
         )
-        valid = bool(lines) and not any(
+        valid = result != sentinel and bool(lines) and not any(
             marker in lower_result for marker in invalid_clipboard_markers
         )
         if expected_count is not None:
