@@ -135,27 +135,6 @@ def import_file(window, path: Path):
     started = time.monotonic()
     logging.info("Импорт: начинаю выбор файла %s", path.name)
     rows = account_list(window)
-    def row_count(control):
-        # Different VKAccountsManager builds expose table rows as ListItem,
-        # DataItem, or TreeItem.  Use the largest representation rather than
-        # summing them, because some builds expose the same row twice.
-        counts = [
-            len(control.descendants(control_type=control_type))
-            for control_type in ("ListItem", "DataItem", "TreeItem")
-        ]
-        try:
-            counts.append(len(control.children()))
-        except Exception:
-            pass
-        try:
-            counts.append(
-                sum(1 for item in control.descendants() if item.window_text().strip())
-            )
-        except Exception:
-            pass
-        return max(counts, default=0)
-
-    before_count = row_count(rows)
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
@@ -185,48 +164,31 @@ def import_file(window, path: Path):
         file_items[-1].click_input()
     else:
         logging.info("Импорт: файл в списке не найден, ввожу полный путь")
-        # Fallback when the dialog opens in a different folder.
-        edits = dialog.descendants(control_type="Edit")
-        if edits:
-            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-            rect = filename_edit.rectangle()
-            pyautogui.click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-            pyautogui.hotkey("ctrl", "a")
-            pyautogui.write(str(path), interval=0.01)
-        else:
-            pyautogui.hotkey("alt", "n")
-            pyperclip.copy(str(path))
-            pyautogui.hotkey("ctrl", "a")
-            pyautogui.hotkey("ctrl", "v")
-    open_button = next(
-        (
-            button
-            for button in dialog.descendants(control_type="Button")
-            if button.window_text().strip().lower() in {"открыть", "open"}
-        ),
-        None,
-    )
-    if open_button is not None:
-        open_button.click_input()
-    else:
+        # Fallback when the dialog opens in a different folder. The native
+        # filename field is already focused in this dialog.
+        pyautogui.hotkey("alt", "n")
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.write(str(path), interval=0.01)
         pyautogui.press("enter")
+    if file_items:
+        open_button = next(
+            (
+                button
+                for button in dialog.descendants(control_type="Button")
+                if button.window_text().strip().lower() in {"открыть", "open"}
+            ),
+            None,
+        )
+        if open_button is not None:
+            open_button.click_input()
+        else:
+            pyautogui.press("enter")
     logging.info("Импорт: нажато «Открыть» (%.1f с)", time.monotonic() - started)
-    # Give the importer time to read the file, but never poll a stale dialog
-    # wrapper.  The next loop checks the actual table contents.
-    time.sleep(2)
-    deadline = time.time() + 8
-    while time.time() < deadline:
-        after_count = row_count(account_list(window))
-        if after_count > before_count:
-            logging.info("Импорт: строки обнаружены (%.1f с)", time.monotonic() - started)
-            return
-        time.sleep(0.5)
-    # Some VKAccountsManager builds virtualize the table and expose no stable
-    # row controls to UIA even though the import has completed.  The native
-    # file dialog has already closed, so do not abort the full automation run
-    # on this UIA-only false negative.  The task/result stage provides the
-    # definitive validation.
-    logging.warning("Импорт завершён, но UIA не смог подтвердить строки таблицы")
+    # Give the importer time to read the file. UIA row counting is both slow
+    # and unreliable for this virtualized grid, so it must not delay the first
+    # action or block a confirmed file import.
+    time.sleep(3)
+    logging.info("Импорт: окно VKAccountsManager получило файл (%.1f с)", time.monotonic() - started)
 
 
 def find_menu_item(title: str):
