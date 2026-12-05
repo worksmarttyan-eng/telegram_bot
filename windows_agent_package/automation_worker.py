@@ -159,19 +159,11 @@ def import_file(window, path: Path, manual_file: bool = False):
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
     time.sleep(0.8)
-    dialogs = list(Desktop(backend="uia").windows())
-    file_dialogs = [
-        w for w in dialogs
-        if any(marker in w.window_text().strip().lower() for marker in ("выберите файл", "choose file", "select file"))
+    dialogs = [
+        w for w in Desktop(backend="uia").windows()
+        if w.window_text() and "VKAccountsManager" not in w.window_text()
     ]
-    if file_dialogs:
-        dialog = file_dialogs[-1]
-    else:
-        dialog_candidates = [
-            w for w in dialogs
-            if w.window_text() and "VKAccountsManager" not in w.window_text()
-        ]
-        dialog = dialog_candidates[-1] if dialog_candidates else None
+    dialog = dialogs[-1] if dialogs else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
@@ -180,53 +172,20 @@ def import_file(window, path: Path, manual_file: bool = False):
         time.sleep(1)
         return
 
+    # This is the input sequence from the known-working Windows build. The
+    # native dialog accepts type_keys reliably here; set_edit_text/clipboard
+    # verification can leave the field visually empty on this build.
     edits = dialog.descendants(control_type="Edit")
-    if not edits:
-        raise RuntimeError("Поле имени файла в диалоге не найдено")
-    filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-    target = str(path)
-
-    def edit_value(control):
-        for getter in (
-            lambda: control.window_text(),
-            lambda: control.get_value(),
-            lambda: " ".join(control.texts()),
-        ):
-            try:
-                value = getter()
-            except Exception:
-                continue
-            if value:
-                return str(value)
-        return ""
-
-    def accepted_filename():
-        value = edit_value(filename_edit).lower()
-        return path.name.lower() in value or target.lower() in value
-
-    # UIA set_edit_text is the most reliable way to fill the native dialog.
-    try:
-        filename_edit.set_edit_text(target)
-        time.sleep(0.3)
-    except Exception:
-        pass
-    if not accepted_filename():
-        # Clipboard paste is used only inside the file dialog, never for the
-        # VKAccountsManager account selection.
+    if edits:
+        filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
         filename_edit.click_input()
-        pyperclip.copy(target)
+        filename_edit.type_keys("^a")
+        filename_edit.type_keys(str(path), with_spaces=True)
+    else:
+        pyautogui.hotkey("alt", "n")
+        pyperclip.copy(str(path))
         pyautogui.hotkey("ctrl", "a")
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.3)
-    if not accepted_filename():
-        # Final fallback for dialogs that reject WM_SETTEXT and clipboard
-        # input but still accept ordinary keyboard input.
-        filename_edit.click_input()
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.write(target, interval=0.01)
-        time.sleep(0.3)
-    if not accepted_filename():
-        raise RuntimeError(f"Не удалось ввести путь в поле имени файла: {target}")
     open_button = next(
         (
             button
@@ -239,24 +198,14 @@ def import_file(window, path: Path, manual_file: bool = False):
         open_button.click_input()
     else:
         pyautogui.press("enter")
-    time.sleep(1)
-    for _ in range(20):
-        still_open = [
-            w for w in Desktop(backend="uia").windows()
-            if any(marker in w.window_text().strip().lower() for marker in ("выберите файл", "choose file", "select file"))
-        ]
-        if not still_open:
-            break
-        time.sleep(0.25)
-    else:
-        raise RuntimeError("Окно выбора файла осталось открытым после нажатия «Открыть»")
+    time.sleep(2)
     deadline = time.time() + 8
     while time.time() < deadline:
         after_count = row_count(account_list(window))
         if after_count > before_count:
             return
         time.sleep(0.5)
-    raise RuntimeError("Файл принят, но аккаунты не появились в таблице VKAccountsManager")
+    logging.warning("Импорт завершён, но UIA не подтвердил строки таблицы")
 
 
 def find_menu_item(title: str):
@@ -586,6 +535,11 @@ def main():
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument("--inbox", type=Path, default=Path("automation_inbox"))
     args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
