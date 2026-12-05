@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 import pyautogui
 import pyperclip
 import requests
-from PIL import ImageGrab
+from PIL import ImageChops, ImageGrab
 from pywinauto import Desktop
 
 from red_rows_probe import detect_red_rows
@@ -181,7 +181,6 @@ def import_file(window, path: Path, manual_file: bool = False):
             pass
         return max(counts, default=0)
 
-    before_count = row_count(rows)
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
@@ -199,54 +198,84 @@ def import_file(window, path: Path, manual_file: bool = False):
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
+
+    # Capture the table only after the import dialog is open. Opening the
+    # context menu can change focus/selection; that change is not an import.
+    table_rect = rows.rectangle()
+    table_before = pyautogui.screenshot().crop(
+        (table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
+    )
+    before_count = row_count(rows)
     if manual_file:
         logging.info("Импорт: выберите %s вручную и нажмите «Открыть»", path.name)
+        manual_deadline = time.time() + 300
+        while time.time() < manual_deadline:
+            open_dialogs = [
+                item for item in Desktop(backend="uia").windows()
+                if item.window_text() == dialog.window_text()
+            ]
+            if not open_dialogs:
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("Диалог выбора файла не закрыт после ручного выбора")
+    else:
+        # This is the known-working sequence from the Windows build. The
+        # complete path goes into the filename field. Navigating the folder
+        # first is unreliable on this VKAccountsManager dialog and can leave
+        # an invalid fragment in the field.
+        edits = dialog.descendants(control_type="Edit")
+        if edits:
+            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+            filename_edit.click_input()
+            filename_edit.type_keys("^a")
+            filename_edit.type_keys(str(path), with_spaces=True)
+        else:
+            pyautogui.hotkey("alt", "n")
+            pyperclip.copy(str(path))
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.hotkey("ctrl", "v")
+        open_button = next(
+            (
+                button
+                for button in dialog.descendants(control_type="Button")
+                if button.window_text().strip().lower() in {"открыть", "open"}
+            ),
+            None,
+        )
+        if open_button is not None:
+            open_button.click_input()
+        else:
+            pyautogui.press("enter")
         time.sleep(1)
-        return
-
-    # First move the native dialog to the source file's parent directory.
-    # Without this step Windows can keep the last VKAccountsManager folder
-    # and resolve a same-named file from the wrong directory.
-    dialog.set_focus()
-    pyautogui.hotkey("alt", "d")
-    pyperclip.copy(str(path.parent))
-    pyautogui.hotkey("ctrl", "v")
-    pyautogui.press("enter")
-    time.sleep(0.8)
-
-    # This is the input sequence from the known-working Windows build. The
-    # native dialog accepts type_keys reliably for the filename itself.
-    edits = dialog.descendants(control_type="Edit")
-    if edits:
-        filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-        filename_edit.click_input()
-        filename_edit.type_keys("^a")
-        filename_edit.type_keys(path.name, with_spaces=True)
-    else:
-        pyautogui.hotkey("alt", "n")
-        pyperclip.copy(path.name)
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.hotkey("ctrl", "v")
-    open_button = next(
-        (
-            button
-            for button in dialog.descendants(control_type="Button")
-            if button.window_text().strip().lower() in {"открыть", "open"}
-        ),
-        None,
-    )
-    if open_button is not None:
-        open_button.click_input()
-    else:
-        pyautogui.press("enter")
-    time.sleep(2)
+    if not manual_file:
+        # If the native dialog stayed open, the file was not accepted. Do not
+        # continue to the copy step and do not send a stale result.
+        remaining = [
+            item for item in Desktop(backend="uia").windows()
+            if item.window_text() and "VKAccountsManager" not in item.window_text()
+        ]
+        if any(item.window_text() == dialog.window_text() for item in remaining):
+            raise RuntimeError(f"Файл не был открыт в VKAccountsManager: {path.name}")
     deadline = time.time() + 8
     while time.time() < deadline:
         after_count = row_count(account_list(window))
         if after_count > before_count:
+            logging.info("Импорт подтверждён: строк в таблице стало больше (%s -> %s)", before_count, after_count)
+            return
+        table_after = pyautogui.screenshot().crop(
+            (table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
+        )
+        # UIA often exposes no row controls in VKAccountsManager. A visible
+        # table change is a second signal; an unchanged table is a hard
+        # failure because copying then could send old accounts.
+        diff = ImageChops.difference(table_before, table_after).convert("L")
+        changed = sum(1 for pixel in diff.resize((96, 64)).getdata() if pixel >= 18)
+        if changed >= 120:
+            logging.info("Импорт подтверждён по изменению таблицы (%s пикселей)", changed)
             return
         time.sleep(0.5)
-    logging.info("Импорт передан VKAccountsManager; UIA не подтвердил строки таблицы")
+    raise RuntimeError("Файл выбран, но аккаунты не появились в таблице VKAccountsManager")
 
 
 def find_menu_item(title: str):
@@ -432,7 +461,13 @@ def run_task_and_copy_result(window, selected_count: int, max_wait_seconds: int 
 def copy_imported_accounts(window, selected_count: int) -> str:
     """Copy only the accounts appended by the current order."""
     select_last_rows(window, selected_count)
-    return copy_result(window)
+    result = copy_result(window)
+    result_count = sum(1 for line in result.splitlines() if line.strip())
+    if result_count < selected_count:
+        raise RuntimeError(
+            f"Скопировано аккаунтов меньше ожидаемого: {result_count} из {selected_count}"
+        )
+    return result
 
 
 def delete_red_rows(window) -> int:
