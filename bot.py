@@ -257,6 +257,13 @@ async def deliver_automation_results(bot: Bot):
                         BufferedInputFile(content, filename=filename),
                     )
                     logging.info("Telegram accepted automation result: %s", order_id)
+                    buyer_id = int(order["employee_id"])
+                    if OWNER_ID and OWNER_ID != buyer_id:
+                        await bot.send_document(
+                            OWNER_ID,
+                            BufferedInputFile(content, filename=filename),
+                        )
+                        logging.info("Telegram accepted owner copy: %s", order_id)
                     final_status = "needs_review" if order.get("error_message") else "completed"
                     delivery_update = {
                         "processing_status": final_status,
