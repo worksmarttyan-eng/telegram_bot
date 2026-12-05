@@ -113,9 +113,55 @@ def import_file(window, path: Path):
     if not text.strip():
         raise RuntimeError(f"Файл пустой: {path.name}")
     pyperclip.copy(text)
-    window.set_focus()
-    pyautogui.hotkey("ctrl", "v")
+    rows = account_list(window)
+    context_action(window, rows, "Вставить аккаунты с буфера обмена")
     time.sleep(1)
+
+
+def account_list(window):
+    lists = window.descendants(control_type="List")
+    if not lists:
+        raise RuntimeError("Список аккаунтов VKAccountsManager не найден")
+    return lists[0]
+
+
+def context_action(window, list_control, title: str):
+    list_control.click_input()
+    pyautogui.rightClick()
+    time.sleep(0.5)
+    for popup in Desktop(backend="uia").windows(class_name="#32768"):
+        for item in popup.descendants(control_type="MenuItem"):
+            if item.window_text().strip() == title:
+                item.click_input()
+                time.sleep(0.8)
+                return
+    raise RuntimeError(f"Пункт контекстного меню не найден: {title}")
+
+
+def run_task_and_copy_result(window, max_wait_seconds: int = 900) -> str:
+    rows = account_list(window)
+    rows.click_input()
+    pyautogui.hotkey("ctrl", "a")
+    context_action(window, rows, "Запустить задание с данного аккаунта")
+    deadline = time.time() + max_wait_seconds
+    while time.time() < deadline:
+        time.sleep(5)
+        texts = " ".join(
+            control.window_text().strip()
+            for control in window.descendants()
+            if control.window_text().strip()
+        )
+        if "Работа окончена" in texts or "Задание завершено" in texts:
+            break
+    else:
+        raise RuntimeError("VKAccountsManager не сообщил о завершении задания")
+    rows.click_input()
+    pyautogui.hotkey("ctrl", "a")
+    context_action(window, rows, "Копировать аккаунты в буфер обмена")
+    result = pyperclip.paste()
+    if not result.strip():
+        raise RuntimeError("VKAccountsManager скопировал пустой результат")
+    return result
 
 
 def download_sources(order: dict, inbox: Path):
@@ -140,6 +186,17 @@ def notify(token: str, chat_id: int, text: str):
     requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=30).raise_for_status()
 
 
+def send_document(token: str, chat_id: int, path: Path):
+    with path.open("rb") as stream:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendDocument",
+            data={"chat_id": chat_id},
+            files={"document": (path.name, stream, "text/plain")},
+            timeout=120,
+        )
+    response.raise_for_status()
+
+
 def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str, local_files=None):
     order_id = order["id"]
     employee_id = int(order["employee_id"])
@@ -156,14 +213,28 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
         select_task(window, binding["task_name"])
         for path in paths:
             import_file(window, path)
-        if run_task:
-            raise RuntimeError("Автозапуск задачи ещё не включён для первого теста")
+        if not run_task:
+            client.update(order_id, {
+                "processing_status": "needs_review",
+                "task_binding_id": binding["id"],
+                "error_message": "Файл импортирован; запуск отключён без --run-task.",
+            })
+            notify(telegram_token, employee_id, "Файл загружен в VKAccountsManager и ожидает запуска тестовой обработки.")
+            return
+        result_text = run_task_and_copy_result(window)
+        result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
+        result_path.write_text(result_text, encoding="utf-8")
+        send_document(telegram_token, employee_id, result_path)
         client.update(order_id, {
-            "processing_status": "needs_review",
+            "processing_status": "completed",
+            "delivery_status": "sent",
             "task_binding_id": binding["id"],
-            "error_message": "Файл импортирован в VKAccountsManager; требуется ручная проверка первого запуска.",
+            "result_files": [{"filename": result_path.name, "path": str(result_path)}],
+            "completed_at": datetime.now().astimezone().isoformat(),
+            "delivered_at": datetime.now().astimezone().isoformat(),
+            "error_message": None,
         })
-        notify(telegram_token, employee_id, "Файл загружен в VKAccountsManager и ожидает проверки первого запуска.")
+        notify(telegram_token, employee_id, "Обработанный файл из VKAccountsManager отправлен в Telegram.")
     except Exception as exc:
         logging.exception("Ошибка заказа %s", order_id)
         client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})
