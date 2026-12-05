@@ -417,6 +417,7 @@ def import_file(window, path: Path, manual_file: bool = False):
             try:
                 user32 = ctypes.windll.user32
                 edit_handles = []
+                rect_type = ctypes.c_long * 4
                 enum_proc_type = ctypes.WINFUNCTYPE(
                     ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p
                 )
@@ -430,16 +431,24 @@ def import_file(window, path: Path, manual_file: bool = False):
                         "richedit20w",
                         "richedit50w",
                     }:
-                        edit_handles.append(hwnd)
+                        rect = rect_type()
+                        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                        edit_handles.append((hwnd, rect[3]))
                     return True
 
                 user32.EnumChildWindows(dialog_handle, enum_child, 0)
-                for hwnd in edit_handles:
-                    user32.SendMessageW(hwnd, 0x000C, 0, ctypes.c_wchar_p(target))  # WM_SETTEXT
+                # In the standard Windows picker the filename box is the
+                # lowest Edit control; the other Edit is usually the search
+                # box at the top of the dialog.
+                edit_handles.sort(key=lambda item: item[1], reverse=True)
+                for hwnd, _bottom in edit_handles[:1]:
+                    result = user32.SendMessageW(
+                        hwnd, 0x000C, 0, ctypes.c_wchar_p(target)
+                    )  # WM_SETTEXT
                     length = user32.GetWindowTextLengthW(hwnd)
                     value = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, value, length + 1)
-                    if matches_target(value.value):
+                    if result or matches_target(value.value):
                         return True
             except Exception:
                 logging.debug("Не удалось заполнить native Edit через Win32", exc_info=True)
