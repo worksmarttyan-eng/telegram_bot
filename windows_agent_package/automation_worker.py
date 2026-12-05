@@ -937,7 +937,8 @@ def collect_result(client: QueueClient, order: dict, inbox: Path):
         window = main_window()
         # Do not switch task tabs here: that click can clear the user's blue
         # selection. The operator has already selected the result rows.
-        result_text = copy_result(window)
+        expected_count = int(order.get("quantity") or 0) or None
+        result_text = copy_result(window, expected_count)
         result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
         result_path.parent.mkdir(parents=True, exist_ok=True)
         result_path.write_text(result_text, encoding="utf-8")
