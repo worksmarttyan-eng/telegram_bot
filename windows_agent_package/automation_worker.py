@@ -236,7 +236,7 @@ def copy_result(window) -> str:
     rows = account_list(window)
     rows.click_input()
     pyautogui.hotkey("ctrl", "a")
-    context_action(window, rows, "Копировать аккаунты в буфер обмена")
+    context_action(window, rows, "Скопировать аккаунты в буфер обмена")
     result = pyperclip.paste()
     if not result.strip():
         raise RuntimeError("VKAccountsManager скопировал пустой результат")
