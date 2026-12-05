@@ -603,6 +603,13 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                 async with session.get(file_url) as response:
                     response.raise_for_status()
                     delivered_files.append((file_info["filename"], await response.read()))
+            source_files = [
+                {
+                    "filename": filename,
+                    "content_base64": base64.b64encode(file_bytes).decode("ascii"),
+                }
+                for filename, file_bytes in delivered_files
+            ]
             automation_order = None
             automation_requested = bool(position.get("ad_method"))
             if automation_requested:
@@ -610,13 +617,6 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                 # shop credential. Store their bytes in the queue so the
                 # Windows worker does not need a second shop authentication
                 # step and never falls back to an old local file.
-                source_files = [
-                    {
-                        "filename": filename,
-                        "content_base64": base64.b64encode(file_bytes).decode("ascii"),
-                    }
-                    for filename, file_bytes in delivered_files
-                ]
                 try:
                     automation_order = enqueue_automation_order(
                         str(request["id"]), employee_id, position["ad_method"], quantity, source_files
@@ -634,29 +634,29 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                         OWNER_ID,
                         f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена. Причина: {exc}",
                     )
-                if automation_order and OWNER_ID:
-                    # Keep an owner-side recovery copy immediately after the
-                    # purchase. This does not alter processing or delivery
-                    # status and lets the owner manually fulfill a failed
-                    # order without asking the shop for the file again.
-                    backup_order = {
-                        **automation_order,
-                        "employee_id": employee_id,
-                        "buyer_name": request["employee_name"],
-                        "ad_method": position["ad_method"],
-                        "quantity": quantity,
-                        "processing_status": "paid",
-                        "delivery_status": "not_sent",
-                        "external_order_id": order["order_id"],
-                        "source_files": source_files,
-                    }
-                    sent_count, backup_failures = await send_owner_source_files(bot, [backup_order])
-                    if backup_failures:
-                        await bot.send_message(
-                            OWNER_ID,
-                            f"ВНИМАНИЕ: резервная копия покупки №{order['order_id']} отправлена частично: "
-                            f"{sent_count} файл(ов), ошибок: {len(backup_failures)}.",
-                        )
+            if OWNER_ID and source_files:
+                # Keep an owner-side recovery copy immediately after every
+                # completed purchase, including a purchase whose automation
+                # queue entry could not be created. This does not alter
+                # processing or delivery status.
+                backup_order = {
+                    **(automation_order or {}),
+                    "employee_id": employee_id,
+                    "buyer_name": request["employee_name"],
+                    "ad_method": position.get("ad_method"),
+                    "quantity": quantity,
+                    "processing_status": "paid",
+                    "delivery_status": "not_sent",
+                    "external_order_id": order["order_id"],
+                    "source_files": source_files,
+                }
+                sent_count, backup_failures = await send_owner_source_files(bot, [backup_order])
+                if backup_failures:
+                    await bot.send_message(
+                        OWNER_ID,
+                        f"ВНИМАНИЕ: резервная копия покупки №{order['order_id']} отправлена частично: "
+                        f"{sent_count} файл(ов), ошибок: {len(backup_failures)}.",
+                    )
             if delivered_files and not automation_requested:
                 # Products without a VK Manager workflow are delivered as-is.
                 for filename, file_bytes in delivered_files:
