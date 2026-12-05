@@ -265,6 +265,90 @@ async def send_owner_source_files(bot: Bot, orders: list[dict]):
     return sent, failures
 
 
+def owner_combined_filename(employee_id: int, buyer_name: str | None) -> str:
+    label = str(buyer_name or employee_id)
+    safe_label = "".join(
+        char if char.isalnum() or char in "._-" else "_"
+        for char in label
+    ).strip("_") or str(employee_id)
+    return f"owner_accounts_{employee_id}_{safe_label}.txt"
+
+
+async def send_owner_combined_source_files(bot: Bot, orders: list[dict]):
+    """Combine all saved source files per buyer and send one file per buyer."""
+    groups = {}
+    failures = []
+    for order in orders:
+        source_files = order.get("source_files") or []
+        if not source_files:
+            failures.append(f"{order.get('id')}: исходный файл не сохранён")
+            continue
+        employee_id = int(order["employee_id"])
+        group = groups.setdefault(
+            employee_id,
+            {
+                "employee_id": employee_id,
+                "buyer_name": order.get("buyer_name") or str(employee_id),
+                "parts": [],
+                "orders": [],
+                "accounts": 0,
+                "files": 0,
+            },
+        )
+        order_label = order.get("external_order_id") or order.get("id")
+        group["orders"].append(
+            f"{order_label} ({order.get('processing_status')}/{order.get('delivery_status')})"
+        )
+        group["accounts"] += int(order.get("quantity") or 0)
+        for source in source_files:
+            filename = source.get("filename") or "source.txt"
+            payload = source.get("content_base64")
+            if not payload:
+                failures.append(f"{order.get('id')}: {filename} — отсутствует содержимое")
+                continue
+            try:
+                content = base64.b64decode(payload, validate=True)
+            except Exception as exc:
+                failures.append(f"{order.get('id')}: {filename} — {exc}")
+                continue
+            if group["parts"] and not group["parts"][-1].endswith(b"\n"):
+                group["parts"].append(b"\n")
+            group["parts"].append(content)
+            group["files"] += 1
+
+    sent_users = 0
+    sent_accounts = 0
+    for group in groups.values():
+        content = b"".join(group["parts"])
+        if not content:
+            failures.append(f"{group['employee_id']}: объединённый файл пуст")
+            continue
+        caption = (
+            "Объединённая резервная копия купленных аккаунтов\n"
+            f"Пользователь: {group['buyer_name']}\n"
+            f"Telegram ID: {group['employee_id']}\n"
+            f"Заказов: {len(group['orders'])}\n"
+            f"Аккаунтов по заказам: {group['accounts']}\n"
+            f"Файлов объединено: {group['files']}\n"
+            f"Заказы: {', '.join(group['orders'])[:700]}"
+        )
+        try:
+            await bot.send_document(
+                OWNER_ID,
+                BufferedInputFile(
+                    content,
+                    filename=owner_combined_filename(group["employee_id"], group["buyer_name"]),
+                ),
+                caption=caption,
+            )
+            sent_users += 1
+            sent_accounts += group["accounts"]
+        except Exception as exc:
+            logging.exception("Не удалось отправить объединённый файл владельцу для %s", group["employee_id"])
+            failures.append(f"{group['employee_id']}: объединённый файл — {exc}")
+    return sent_users, sent_accounts, failures
+
+
 async def deliver_automation_results(bot: Bot):
     """Deliver verified worker results from Railway and never re-run VK work."""
     if not os.getenv("SUPABASE_SERVICE_KEY"):
@@ -864,6 +948,30 @@ async def automation_owner_files(message: Message):
     except Exception as exc:
         logging.exception("Не удалось выполнить резервную выдачу владельцу")
         await message.answer(f"Не удалось отправить резервные файлы: {exc}")
+
+
+@router.message(Command("automation_owner_accounts"))
+async def automation_owner_accounts(message: Message):
+    """Send one combined source file per buyer to the owner."""
+    if message.from_user.id != OWNER_ID:
+        return
+    try:
+        orders = owner_source_orders(include_completed=True)
+        if not orders:
+            await message.answer("Сохранённых исходных файлов для объединения не найдено.")
+            return
+        sent_users, sent_accounts, failures = await send_owner_combined_source_files(message.bot, orders)
+        text = (
+            "Объединённая выдача владельцу завершена.\n"
+            f"Пользователей: {sent_users}\n"
+            f"Аккаунтов по заказам: {sent_accounts}."
+        )
+        if failures:
+            text += f" Не включено/не отправлено: {len(failures)} записей."
+        await message.answer(text)
+    except Exception as exc:
+        logging.exception("Не удалось выполнить объединённую выдачу владельцу")
+        await message.answer(f"Не удалось отправить объединённые файлы: {exc}")
 
 
 @router.message(Command("automation_unbind"))
