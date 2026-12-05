@@ -147,16 +147,17 @@ def reject_purchase_request(request_id: str):
 def enqueue_automation_order(purchase_request_id: str, employee_id: int, ad_method: str, quantity: int, source_files: list[dict]):
     if ad_method not in {"1.0", "2.0"}:
         return None
-    result = cloud_db.table("automation_orders").insert({
-        "purchase_request_id": purchase_request_id,
-        "employee_id": employee_id,
-        "ad_method": ad_method,
-        "quantity": quantity,
-        "source_files": source_files,
-        "processing_status": "waiting_schedule",
-        "delivery_status": "not_sent",
+    result = cloud_db.rpc("enqueue_automation_order", {
+        "p_purchase_request_id": purchase_request_id,
+        "p_employee_id": employee_id,
+        "p_ad_method": ad_method,
+        "p_quantity": quantity,
+        "p_source_files": source_files,
     }).execute()
-    return (result.data or [None])[0]
+    data = result.data or {}
+    if not data.get("success"):
+        raise RuntimeError(data.get("message", "automation order was not created"))
+    return data.get("order")
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -375,9 +376,12 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                     automation_order = enqueue_automation_order(
                         str(request["id"]), employee_id, position["ad_method"], quantity, source_files
                     )
-                except Exception:
+                except Exception as exc:
                     logging.exception("Не удалось добавить покупку в очередь автоматизации")
-                    await bot.send_message(OWNER_ID, f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена.")
+                    await bot.send_message(
+                        OWNER_ID,
+                        f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена. Причина: {exc}",
+                    )
             delivered_files = []
             for file_info in order.get("files", []):
                 file_url = "http://46.224.165.101" + file_info["url"]

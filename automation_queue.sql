@@ -58,6 +58,62 @@ create index if not exists automation_orders_status_idx
 create index if not exists automation_orders_employee_idx
     on public.automation_orders (employee_id, created_at desc);
 
+-- The bot uses this security-definer function instead of inserting directly
+-- with an anon/authenticated table key. It validates the approved purchase
+-- without exposing purchase_requests to the bot client.
+create or replace function public.enqueue_automation_order(
+    p_purchase_request_id uuid,
+    p_employee_id bigint,
+    p_ad_method text,
+    p_quantity integer,
+    p_source_files jsonb
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    request_row purchase_requests;
+    order_row automation_orders;
+begin
+    select * into request_row
+    from purchase_requests
+    where id = p_purchase_request_id;
+
+    if not found then
+        return jsonb_build_object('success', false, 'message', 'Purchase request was not found');
+    end if;
+    if request_row.status not in ('approved', 'paid') then
+        return jsonb_build_object('success', false, 'message', 'Purchase request is not approved');
+    end if;
+    if request_row.employee_id <> p_employee_id
+       or request_row.quantity <> p_quantity
+       or request_row.position->>'ad_method' <> p_ad_method then
+        return jsonb_build_object('success', false, 'message', 'Purchase request does not match the automation order');
+    end if;
+
+    select * into order_row
+    from automation_orders
+    where purchase_request_id = p_purchase_request_id;
+    if found then
+        return jsonb_build_object('success', true, 'order', row_to_json(order_row));
+    end if;
+
+    insert into automation_orders (
+        purchase_request_id, employee_id, ad_method, quantity, source_files,
+        processing_status, delivery_status
+    ) values (
+        p_purchase_request_id, p_employee_id, p_ad_method, p_quantity,
+        coalesce(p_source_files, '[]'::jsonb), 'waiting_schedule', 'not_sent'
+    ) returning * into order_row;
+
+    return jsonb_build_object('success', true, 'order', row_to_json(order_row));
+end;
+$$;
+
+grant execute on function public.enqueue_automation_order(uuid, bigint, text, integer, jsonb)
+    to anon, authenticated, service_role;
+
 create unique index if not exists automation_orders_request_uidx
     on public.automation_orders (purchase_request_id)
     where purchase_request_id is not null;
