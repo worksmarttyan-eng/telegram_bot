@@ -281,7 +281,7 @@ def import_file(window, path: Path, manual_file: bool = False):
     pyautogui.press("right")
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
-    time.sleep(0.8)
+    time.sleep(1.2)
     try:
         app_pid = window.element_info.process_id
     except Exception:
@@ -345,9 +345,9 @@ def import_file(window, path: Path, manual_file: bool = False):
     dialog = None
     dialog_backend = None
     dialog_candidates = []
-    # The submenu can take a moment to create the native dialog. Poll briefly
-    # instead of declaring failure while VK Manager is still opening it.
-    for _ in range(12):
+    # The submenu can take several seconds to create the native dialog on a
+    # busy Windows desktop. Keep polling long enough to cover that delay.
+    for _ in range(60):
         all_candidates = all_file_dialogs()
         preferred_candidates = [
             entry for entry in all_candidates if is_app_dialog(entry[1])
