@@ -155,6 +155,7 @@ def import_file(window, path: Path):
     # Prefer selecting the visible file item. This avoids keyboard-layout and
     # clipboard issues in the remote desktop file dialog.
     names = {path.name.lower(), path.stem.lower()}
+    selected_by_mouse = False
     file_items = [
         item for item in dialog.descendants()
         if item.window_text().strip().lower() in names
@@ -163,28 +164,35 @@ def import_file(window, path: Path):
         logging.info("Импорт: файл найден в списке диалога")
         file_items[-1].click_input()
     else:
-        logging.info("Импорт: файл в списке не найден, ввожу полный путь")
-        # Fallback when the dialog opens in a different folder. The native
-        # filename field is already focused in this dialog.
-        pyautogui.hotkey("alt", "n")
-        pyperclip.copy(str(path))
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.hotkey("ctrl", "v")
+        logging.info("Импорт: UIA не видит файл, выбираю видимую строку мышью")
+        # In this VKAccountsManager dialog the file list is visible but is not
+        # exposed as UIA items. The second row is the source TXT file (the
+        # first row is windows_agent_package). Use proportions of the dialog
+        # rectangle so this also works when the remote window is moved/resized.
+        rect = dialog.rectangle()
+        file_x = rect.left + int(rect.width() * 0.30)
+        file_y = rect.top + int(rect.height() * 0.31)
+        pyautogui.doubleClick(file_x, file_y, interval=0.12)
+        selected_by_mouse = True
     # Always click the native Open button. Enter is unreliable here because
     # the filename field can keep keyboard focus without submitting the
     # dialog.
-    open_button = next(
-        (
-            button
-            for button in dialog.descendants(control_type="Button")
-            if button.window_text().strip().lower() in {"открыть", "open"}
-        ),
-        None,
-    )
-    if open_button is not None:
-        open_button.click_input()
-    else:
-        pyautogui.press("enter")
+    if not selected_by_mouse:
+        open_button = next(
+            (
+                button
+                for button in dialog.descendants(control_type="Button")
+                if button.window_text().strip().lower() in {"открыть", "open"}
+            ),
+            None,
+        )
+        if open_button is not None:
+            open_button.click_input()
+        else:
+            rect = dialog.rectangle()
+            open_x = rect.left + int(rect.width() * 0.81)
+            open_y = rect.top + int(rect.height() * 0.94)
+            pyautogui.click(open_x, open_y)
     logging.info("Импорт: нажато «Открыть» (%.1f с)", time.monotonic() - started)
     # Give the importer time to read the file. UIA row counting is both slow
     # and unreliable for this virtualized grid, so it must not delay the first
