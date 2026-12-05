@@ -302,9 +302,32 @@ def import_file(window, path: Path, manual_file: bool = False):
             and "Windows PowerShell" not in w.window_text()
         ]
         dialog = candidates[-1] if candidates else None
+        if dialog is not None:
+            dialog_candidates = [("uia", dialog)]
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
+
+    def click_open_button() -> bool:
+        """Click the native dialog's Open button through either backend."""
+        seen = set()
+        for _backend, candidate in [*dialog_candidates, (dialog_backend, dialog)]:
+            if candidate is None or id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            try:
+                buttons = candidate.descendants(control_type="Button")
+            except Exception:
+                continue
+            for button in buttons:
+                try:
+                    label = button.window_text().strip().casefold()
+                    if label in {"открыть", "open"}:
+                        button.click_input()
+                        return True
+                except Exception:
+                    continue
+        return False
 
     # Capture the table only after the import dialog is open. Opening the
     # context menu can change focus/selection; that change is not an import.
@@ -345,7 +368,6 @@ def import_file(window, path: Path, manual_file: bool = False):
         if file_items:
             file_items[-1].click_input()
             time.sleep(0.2)
-            pyautogui.press("enter")
         else:
             # Fallback for a dialog opened in another folder.
             try:
@@ -367,7 +389,6 @@ def import_file(window, path: Path, manual_file: bool = False):
                     pyautogui.hotkey("ctrl", "a")
                     pyautogui.hotkey("ctrl", "v")
                 time.sleep(0.3)
-                pyautogui.press("enter")
             else:
                 # Native dialogs in some builds have no UIA Edit control at
                 # all. Alt+N focuses the filename field without touching the
@@ -377,8 +398,27 @@ def import_file(window, path: Path, manual_file: bool = False):
                 pyautogui.hotkey("ctrl", "a")
                 pyautogui.hotkey("ctrl", "v")
                 time.sleep(0.3)
+        if not click_open_button():
+            pyautogui.press("enter")
+        # Give the native dialog time to process the file selection. If the
+        # first activation did not close it, retry the Open button a few times
+        # before reporting a real failure.
+        for _ in range(6):
+            time.sleep(0.5)
+            remaining = []
+            for backend in ("uia", "win32"):
+                try:
+                    remaining.extend(
+                        Desktop(backend=backend).windows(
+                            title_re=r".*(Выберите файл|Choose File|Select File).*"
+                        )
+                    )
+                except Exception:
+                    continue
+            if not remaining:
+                break
+            if not click_open_button():
                 pyautogui.press("enter")
-        time.sleep(1)
     if not manual_file:
         # If the native dialog stayed open, the file was not accepted. Do not
         # continue to the copy step and do not send a stale result.
