@@ -1089,6 +1089,7 @@ async def owner_report(message: Message):
         )
         for e in employees
     ]
+    rows = [row for row in rows if row[2] or row[3] or any(row[4].values())]
     rows.sort(key=lambda row: row[2], reverse=True)
     if not rows:
         await message.answer("Сотрудников пока нет.")
@@ -1096,30 +1097,39 @@ async def owner_report(message: Message):
     total = sum(row[2] for row in rows)
     total_quantity = sum(row[3] for row in rows)
     total_method_quantities = {"1.0": 0, "2.0": 0}
-    employee_blocks = []
+    buttons = []
     for name, username, amount, quantity, employee_method_quantities in rows:
         label = f"@{username}" if username else name
         for method in ("1.0", "2.0"):
             total_method_quantities[method] += employee_method_quantities[method]
-        employee_blocks.append(
-            f"👤 {label}\n"
-            f"💰 {amount:.2f} USDT  |  📦 {quantity} шт.\n"
-            f"1.0: {employee_method_quantities['1.0']} шт.  |  "
-            f"2.0: {employee_method_quantities['2.0']} шт."
-        )
+        buttons.append([
+            InlineKeyboardButton(
+                text=(
+                    f"👤 {label}  ·  💰 {amount:.2f}  ·  📦 {quantity} шт.  ·  "
+                    f"1.0: {employee_method_quantities['1.0']}  |  "
+                    f"2.0: {employee_method_quantities['2.0']}"
+                ),
+                callback_data="owner_report:noop",
+            )
+        ])
 
-    text = [
-        "📊 ОТЧЁТ ПО СОТРУДНИКАМ",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"💰 Расход: {total:.2f} USDT  |  📦 Всего: {total_quantity} шт.",
-        "",
-        *employee_blocks,
-        "",
-        "📈 ИТОГО ПО МЕТОДАМ",
-        f"1.0: {total_method_quantities['1.0']} шт.",
-        f"2.0: {total_method_quantities['2.0']} шт.",
-    ]
-    await message.answer("\n".join(text))
+    text = (
+        "📊 ОТЧЁТ ПО СОТРУДНИКАМ\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"💰 Расход: {total:.2f} USDT  |  📦 Всего: {total_quantity} шт.\n"
+        f"📈 Методы: 1.0 — {total_method_quantities['1.0']} шт.  |  "
+        f"2.0 — {total_method_quantities['2.0']} шт."
+    )
+    await message.answer(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+@router.callback_query(F.data == "owner_report:noop")
+async def owner_report_noop(callback: CallbackQuery):
+    if callback.from_user.id == OWNER_ID:
+        await callback.answer()
 
 async def main():
     logging.basicConfig(level=logging.INFO)
