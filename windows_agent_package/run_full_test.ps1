@@ -16,11 +16,15 @@ if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
     throw "Source file was not found: $FilePath"
 }
 
-$required = @("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "TELEGRAM_BOT_TOKEN")
+$required = @("SUPABASE_URL")
 foreach ($name in $required) {
     if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
         throw "Required environment variable is missing: $name"
     }
+}
+if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("SUPABASE_WORKER_KEY")) -and
+    [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("SUPABASE_SERVICE_KEY"))) {
+    throw "Required environment variable is missing: SUPABASE_WORKER_KEY or SUPABASE_SERVICE_KEY"
 }
 
 Write-Host "Starting full test for order $OrderId" -ForegroundColor Cyan

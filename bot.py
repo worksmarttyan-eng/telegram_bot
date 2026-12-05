@@ -5,10 +5,12 @@ import os
 import uuid
 import json
 from typing import Optional
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timezone
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 import aiohttp
+import requests
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -26,6 +28,7 @@ SHOP_API_URL = os.getenv("SHOP_API_URL", "http://46.224.165.101/api/shop/v1")
 SHOP_API_KEY = os.getenv("SHOP_API_KEY", "")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+SUPABASE_SERVER_KEY = os.getenv("SUPABASE_SERVICE_KEY") or SUPABASE_KEY
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Не заданы SUPABASE_URL и SUPABASE_KEY")
 cloud_db = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -46,6 +49,7 @@ def menu(is_owner=False):
     rows = [[KeyboardButton(text="Добавить покупку"), KeyboardButton(text="Оплата подписки")]]
     if is_owner:
         rows.append([KeyboardButton(text="Общая статистика расходов")])
+        rows.append([KeyboardButton(text="Автоматизация")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 @router.message(F.text == "Оплата подписки")
@@ -159,6 +163,138 @@ def enqueue_automation_order(purchase_request_id: str, employee_id: int, ad_meth
     if not data.get("success"):
         raise RuntimeError(data.get("message", "automation order was not created"))
     return data.get("order")
+
+
+def automation_snapshot():
+    result = cloud_db.rpc("automation_admin_snapshot", {"p_owner_id": OWNER_ID}).execute()
+    data = result.data or {}
+    if not data.get("success"):
+        raise RuntimeError(data.get("message", "Не удалось получить состояние автоматизации"))
+    return data
+
+
+def server_rest_request(method: str, table: str, params: dict | None = None, payload: dict | None = None):
+    """Use the correct header shape for legacy JWT and new sb_* keys."""
+    if not SUPABASE_SERVER_KEY:
+        raise RuntimeError("SUPABASE_SERVICE_KEY не задан")
+    headers = {
+        "apikey": SUPABASE_SERVER_KEY,
+        "Content-Type": "application/json",
+    }
+    if not SUPABASE_SERVER_KEY.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVER_KEY}"
+    response = requests.request(
+        method,
+        f"{SUPABASE_URL.rstrip('/')}/rest/v1/{table}",
+        params=params,
+        headers=headers,
+        json=payload,
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json() if response.content else []
+
+
+async def deliver_automation_results(bot: Bot):
+    """Deliver verified worker results from Railway and never re-run VK work."""
+    if not os.getenv("SUPABASE_SERVICE_KEY"):
+        logging.error("SUPABASE_SERVICE_KEY не задан: доставка результатов автоматизации отключена")
+        return
+    while True:
+        try:
+            rows = server_rest_request(
+                "GET",
+                "automation_orders",
+                params={
+                    "select": "id,employee_id,processing_status,delivery_status,error_message,delivery_error,result_filename,result_content_base64",
+                    "processing_status": "eq.waiting_delivery",
+                    "delivery_status": "in.(not_sent,error)",
+                    "order": "created_at.asc",
+                    "limit": "10",
+                },
+            ) or []
+            for order in rows:
+                order_id = order["id"]
+                claimed = server_rest_request(
+                    "PATCH",
+                    "automation_orders",
+                    params={
+                        "id": f"eq.{order_id}",
+                        "processing_status": "eq.waiting_delivery",
+                        "delivery_status": "in.(not_sent,error)",
+                    },
+                    payload={"delivery_status": "sending"},
+                ) or []
+                if not claimed:
+                    continue
+                try:
+                    payload = order.get("result_content_base64")
+                    filename = order.get("result_filename") or f"order_{order_id}.txt"
+                    if not payload:
+                        raise RuntimeError("В очереди отсутствует подтверждённый результат")
+                    content = base64.b64decode(payload, validate=True)
+                    await bot.send_document(
+                        int(order["employee_id"]),
+                        BufferedInputFile(content, filename=filename),
+                    )
+                    final_status = "needs_review" if order.get("error_message") else "completed"
+                    delivery_update = {
+                        "processing_status": final_status,
+                        "delivery_status": "sent",
+                        "delivered_at": datetime.now(timezone.utc).isoformat(),
+                        "delivery_error": None,
+                        # Remove the result payload after Telegram accepted it.
+                        "result_content_base64": None,
+                    }
+                    if final_status == "completed":
+                        delivery_update["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    server_rest_request(
+                        "PATCH", "automation_orders", params={"id": f"eq.{order_id}"}, payload=delivery_update
+                    )
+                    text = (
+                        "Ваш заказ обработан. Итоговый файл прикреплён к сообщению."
+                        if final_status == "completed"
+                        else "Файл отправлен, но заказ требует проверки администратора."
+                    )
+                    await bot.send_message(int(order["employee_id"]), text)
+                except Exception as exc:
+                    logging.exception("Ошибка доставки результата %s", order_id)
+                    server_rest_request(
+                        "PATCH",
+                        "automation_orders",
+                        params={"id": f"eq.{order_id}"},
+                        payload={"delivery_status": "error", "delivery_error": str(exc)[:1000]},
+                    )
+                    if OWNER_ID and not order.get("delivery_error"):
+                        await bot.send_message(OWNER_ID, f"Не удалось отправить результат заказа {order_id}: {exc}")
+            if OWNER_ID:
+                issues = server_rest_request(
+                    "GET",
+                    "automation_orders",
+                    params={
+                        "select": "id,employee_id,processing_status,error_message,delivery_error",
+                        "processing_status": "in.(error,needs_review,waiting_binding,waiting_app)",
+                        "admin_notified_at": "is.null",
+                        "order": "created_at.asc",
+                        "limit": "10",
+                    },
+                ) or []
+                for issue in issues:
+                    reason = issue.get("error_message") or issue.get("delivery_error") or "требуется проверка"
+                    await bot.send_message(
+                        OWNER_ID,
+                        f"Автоматизация: заказ {issue['id']} имеет статус {issue['processing_status']}. "
+                        f"Причина: {reason}",
+                    )
+                    server_rest_request(
+                        "PATCH",
+                        "automation_orders",
+                        params={"id": f"eq.{issue['id']}", "admin_notified_at": "is.null"},
+                        payload={"admin_notified_at": datetime.now(timezone.utc).isoformat()},
+                    )
+        except Exception:
+            logging.exception("Ошибка цикла доставки результатов автоматизации")
+        await asyncio.sleep(15)
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -367,6 +503,10 @@ async def execute_approved_purchase(bot: Bot, request: dict):
             if result.get("status") != "completed":
                 release_purchase_limit(reservation_id); await bot.send_message(employee_id, "Оплата прошла, но товар пока не готов. Обратитесь к владельцу."); return
             complete_purchase(reservation_id, employee_id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
+            try:
+                cloud_db.rpc("mark_purchase_request_paid", {"p_request_id": str(request["id"])}).execute()
+            except Exception:
+                logging.exception("Не удалось отметить заявку %s как paid", request["id"])
             delivered_files = []
             for file_info in order.get("files", []):
                 file_url = "http://46.224.165.101" + file_info["url"]
@@ -374,7 +514,8 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                     response.raise_for_status()
                     delivered_files.append((file_info["filename"], await response.read()))
             automation_order = None
-            if position.get("ad_method"):
+            automation_requested = bool(position.get("ad_method"))
+            if automation_requested:
                 # The bot already downloaded the current source files with the
                 # shop credential. Store their bytes in the queue so the
                 # Windows worker does not need a second shop authentication
@@ -390,21 +531,48 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                     automation_order = enqueue_automation_order(
                         str(request["id"]), employee_id, position["ad_method"], quantity, source_files
                     )
+                    try:
+                        cloud_db.rpc("attach_automation_external_order", {
+                            "p_purchase_request_id": str(request["id"]),
+                            "p_external_order_id": str(order["order_id"]),
+                        }).execute()
+                    except Exception:
+                        logging.exception("Не удалось записать внешний номер заказа %s", order["order_id"])
                 except Exception as exc:
                     logging.exception("Не удалось добавить покупку в очередь автоматизации")
                     await bot.send_message(
                         OWNER_ID,
                         f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена. Причина: {exc}",
                     )
-            if delivered_files:
+            if delivered_files and not automation_requested:
+                # Products without a VK Manager workflow are delivered as-is.
                 for filename, file_bytes in delivered_files:
                     await bot.send_document(employee_id, BufferedInputFile(file_bytes, filename=filename))
-                await bot.send_message(OWNER_ID, f"Покупка подтверждена и выполнена\nСотрудник: {request['employee_name']}\nТовар: {order.get('title', position['title'])}\nКоличество: {quantity} шт.\nЗаказ: №{order['order_id']}")
-                for filename, file_bytes in delivered_files:
-                    await bot.send_document(OWNER_ID, BufferedInputFile(file_bytes, filename=filename))
-            await bot.send_message(employee_id, f"Покупка успешно завершена. Заказ №{order['order_id']}")
+            await bot.send_message(
+                OWNER_ID,
+                f"Покупка подтверждена и выполнена\nСотрудник: {request['employee_name']}\n"
+                f"Товар: {order.get('title', position['title'])}\nКоличество: {quantity} шт.\n"
+                f"Заказ: №{order['order_id']}\nОчередь VK Manager: {'добавлена' if automation_order else 'не используется'}",
+            )
             if automation_order:
-                await bot.send_message(employee_id, "Файл также добавлен в очередь обработки VKAccountsManager. Обработка начнётся по расписанию.")
+                now_kyiv = datetime.now(ZoneInfo("Europe/Kyiv"))
+                if now_kyiv.hour < 15:
+                    schedule_text = "Обработка начнётся после 15:00 по киевскому времени."
+                else:
+                    schedule_text = "Заказ ожидает ближайшей обработки Windows-агентом."
+                await bot.send_message(
+                    employee_id,
+                    f"Покупка успешно оформлена. Заказ №{order['order_id']} добавлен в очередь. {schedule_text}"
+                    " Итоговый файл будет отправлен после подтверждения обработки.",
+                )
+            elif automation_requested:
+                await bot.send_message(
+                    employee_id,
+                    f"Покупка №{order['order_id']} завершена, но очередь автоматизации не создана. "
+                    "Администратор уже получил уведомление и проверит заказ.",
+                )
+            else:
+                await bot.send_message(employee_id, f"Покупка успешно завершена. Заказ №{order['order_id']}")
     except Exception:
         try: release_purchase_limit(reservation_id)
         except Exception: pass
@@ -440,6 +608,168 @@ async def subscription_paid(callback: CallbackQuery):
     await callback.message.edit_text(callback.message.text + "\n\n✅ Оплата отмечена как отправленная.")
     await callback.message.bot.send_message(result["employee_id"], "Оплата подписки отправлена владельцем вручную в сети BSC. Сумма: 35 USDT.")
     await callback.answer("Оплата отмечена")
+
+def automation_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Состояние", callback_data="automation:status")],
+        [InlineKeyboardButton(text="Очередь", callback_data="automation:queue")],
+        [InlineKeyboardButton(text="Привязки", callback_data="automation:bindings")],
+        [InlineKeyboardButton(text="Статистика", callback_data="automation:stats")],
+        [InlineKeyboardButton(text="Пауза", callback_data="automation:pause"),
+         InlineKeyboardButton(text="Возобновить", callback_data="automation:resume")],
+    ])
+
+
+def automation_snapshot_text(snapshot: dict, section: str = "status") -> str:
+    settings = snapshot.get("settings") or {}
+    if section == "bindings":
+        rows = snapshot.get("bindings") or []
+        if not rows:
+            return "Привязок пока нет."
+        return "Привязки заданий:\n" + "\n".join(
+            f"• {row['employee_id']} / {row['ad_method']}: {row.get('task_name') or 'не назначено'} "
+            f"({'включено' if row.get('active') else 'отключено'})"
+            for row in rows
+        )
+    if section == "queue":
+        rows = snapshot.get("queue") or []
+        if not rows:
+            return "Очередь пуста."
+        return "Очередь автоматизации:\n" + "\n".join(
+            f"• {row['id']} — {row['employee_id']} / {row['ad_method']} — "
+            f"{row['processing_status']} / {row['delivery_status']}"
+            for row in rows[:30]
+        )
+    if section == "stats":
+        stats = snapshot.get("statistics") or {}
+        return (
+            "Статистика автоматизации:\n"
+            f"• Всего заказов: {stats.get('total', 0)}\n"
+            f"• Завершено: {stats.get('completed', 0)}\n"
+            f"• Ожидают: {stats.get('waiting', 0)}\n"
+            f"• Выполняются: {stats.get('processing', 0)}\n"
+            f"• Ошибки/проверка: {stats.get('errors', 0)}\n"
+            f"• Файлов отправлено: {stats.get('sent', 0)}"
+        )
+    agents = snapshot.get("agents") or []
+    agent_text = "нет heartbeat"
+    if agents:
+        agent = agents[0]
+        agent_text = f"{agent.get('status')} / VK Manager: {agent.get('app_status')} / {agent.get('last_seen_at')}"
+    queue = snapshot.get("queue") or []
+    return (
+        "Состояние автоматизации:\n"
+        f"• Включена: {'да' if settings.get('enabled') else 'нет'}\n"
+        f"• Расписание: {settings.get('processing_start')}–{settings.get('processing_end')} "
+        f"({settings.get('timezone', 'Europe/Kyiv')})\n"
+        f"• Удаление красных строк: {settings.get('red_item_deletion_mode')}\n"
+        f"• Заказов вне финального состояния: {len(queue)}\n"
+        f"• Windows-агент: {agent_text}"
+    )
+
+
+@router.message(F.text == "Автоматизация")
+async def automation_menu(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    try:
+        snapshot = automation_snapshot()
+        await message.answer(automation_snapshot_text(snapshot), reply_markup=automation_keyboard())
+    except Exception as exc:
+        logging.exception("Не удалось открыть меню автоматизации")
+        await message.answer(f"Не удалось получить состояние автоматизации: {exc}")
+
+
+@router.callback_query(F.data.startswith("automation:"))
+async def automation_menu_action(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("Недоступно", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    try:
+        if action == "pause":
+            result = cloud_db.rpc("set_automation_settings", {"p_owner_id": OWNER_ID, "p_enabled": False}).execute().data or {}
+            if not result.get("success"):
+                raise RuntimeError(result.get("message", "не удалось поставить паузу"))
+        elif action == "resume":
+            result = cloud_db.rpc("set_automation_settings", {"p_owner_id": OWNER_ID, "p_enabled": True}).execute().data or {}
+            if not result.get("success"):
+                raise RuntimeError(result.get("message", "не удалось возобновить автоматизацию"))
+        snapshot = automation_snapshot()
+        section = (
+            "queue" if action == "queue" else
+            "bindings" if action == "bindings" else
+            "stats" if action == "stats" else
+            "status"
+        )
+        await callback.message.edit_text(automation_snapshot_text(snapshot, section), reply_markup=automation_keyboard())
+        await callback.answer("Обновлено")
+    except Exception as exc:
+        logging.exception("Ошибка меню автоматизации")
+        await callback.answer(str(exc)[:180], show_alert=True)
+
+
+@router.message(Command("automation_bind"))
+async def automation_bind(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or "").split(maxsplit=3)
+    if len(parts) < 4 or parts[2] not in {"1.0", "2.0"}:
+        await message.answer("Формат: /automation_bind TELEGRAM_ID 1.0|2.0 Название задания")
+        return
+    try:
+        employee_id = int(parts[1])
+    except ValueError:
+        await message.answer("Telegram ID должен быть числом.")
+        return
+    result = cloud_db.rpc("upsert_automation_binding", {
+        "p_owner_id": OWNER_ID, "p_employee_id": employee_id,
+        "p_ad_method": parts[2], "p_task_name": parts[3],
+        "p_task_key": None, "p_active": True,
+    }).execute().data or {}
+    await message.answer("Привязка сохранена." if result.get("success") else result.get("message", "Не удалось сохранить привязку."))
+
+
+@router.message(Command("automation_unbind"))
+async def automation_unbind(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3 or parts[2] not in {"1.0", "2.0"}:
+        await message.answer("Формат: /automation_unbind TELEGRAM_ID 1.0|2.0")
+        return
+    try:
+        employee_id = int(parts[1])
+    except ValueError:
+        await message.answer("Telegram ID должен быть числом.")
+        return
+    result = cloud_db.rpc("delete_automation_binding", {
+        "p_owner_id": OWNER_ID, "p_employee_id": employee_id, "p_ad_method": parts[2]
+    }).execute().data or {}
+    await message.answer("Привязка отключена." if result.get("success") else result.get("message", "Не удалось отключить привязку."))
+
+
+@router.message(Command("automation_schedule"))
+async def automation_schedule(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3:
+        await message.answer("Формат: /automation_schedule 15:00 23:59:59")
+        return
+    try:
+        start = dt_time.fromisoformat(parts[1])
+        end = dt_time.fromisoformat(parts[2])
+    except ValueError:
+        await message.answer("Время укажите в формате HH:MM или HH:MM:SS.")
+        return
+    result = cloud_db.rpc("set_automation_settings", {
+        "p_owner_id": OWNER_ID,
+        "p_processing_start": start.isoformat(),
+        "p_processing_end": end.isoformat(),
+    }).execute().data or {}
+    await message.answer("Расписание сохранено." if result.get("success") else result.get("message", "Не удалось сохранить расписание."))
+
 
 @router.message(F.text == "Мои расходы")
 async def my_expenses(message: Message):
@@ -482,7 +812,12 @@ async def main():
     bot = Bot(TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
-    await dp.start_polling(bot)
+    delivery_task = asyncio.create_task(deliver_automation_results(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        delivery_task.cancel()
+        await asyncio.gather(delivery_task, return_exceptions=True)
 
 if __name__ == "__main__":
     asyncio.run(main())

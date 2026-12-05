@@ -6,11 +6,15 @@ if (-not (Test-Path -LiteralPath $worker -PathType Leaf)) {
     throw "automation_worker.py was not found: $worker"
 }
 
-$required = @("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "TELEGRAM_BOT_TOKEN")
+$required = @("SUPABASE_URL")
 foreach ($name in $required) {
     if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
         throw "Required environment variable is missing: $name"
     }
+}
+if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("SUPABASE_WORKER_KEY")) -and
+    [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("SUPABASE_SERVICE_KEY"))) {
+    throw "Required environment variable is missing: SUPABASE_WORKER_KEY or SUPABASE_SERVICE_KEY"
 }
 
 Write-Host "Automatic order worker is running. Keep this window open." -ForegroundColor Cyan

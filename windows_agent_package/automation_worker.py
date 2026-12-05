@@ -1,8 +1,8 @@
 """Windows queue worker for VKAccountsManager.
 
-The default execution mode imports a queued file, copies the newly added
-accounts, sends the TXT result, and then removes visibly red rows. Optional
-task execution remains available with --run-task.
+The default execution mode imports the queued file, copies only the newly
+added accounts, and transfers the verified TXT result back to Railway for
+delivery. Optional task execution remains available with --run-task.
 """
 from __future__ import annotations
 
@@ -12,9 +12,10 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import time
-from datetime import datetime, time as dt_time
+from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -30,10 +31,23 @@ WINDOW_TITLE_RE = r"VKAccountsManager.*"
 KYIV = ZoneInfo("Europe/Kyiv")
 
 
+class AppUnavailable(RuntimeError):
+    pass
+
+
+class WaitingBinding(RuntimeError):
+    pass
+
+
+class ResultVerificationError(RuntimeError):
+    pass
+
+
 class QueueClient:
-    def __init__(self, url: str, key: str):
+    def __init__(self, url: str, key: str, agent_id: str):
         key = key.strip().strip('"').strip("'")
         self.base = url.rstrip("/") + "/rest/v1"
+        self.agent_id = agent_id
         self.headers = {
             "apikey": key,
             "Content-Type": "application/json",
@@ -51,7 +65,7 @@ class QueueClient:
     def next_order(self):
         params = {
             "select": "*",
-            "processing_status": "eq.waiting_schedule",
+            "processing_status": "in.(paid,waiting_schedule,waiting_time,waiting_mapping,waiting_program,waiting_app,waiting_binding)",
             "order": "created_at.asc",
             "limit": "1",
         }
@@ -69,12 +83,21 @@ class QueueClient:
         response.raise_for_status()
         return (response.json() or [None])[0]
 
-    def claim(self, order_id: str) -> bool:
+    def claim(self, order_id: str, attempts: int = 0) -> bool:
         response = requests.patch(
             f"{self.base}/automation_orders",
-            params={"id": f"eq.{order_id}", "processing_status": "eq.waiting_schedule"},
+            params={
+                "id": f"eq.{order_id}",
+                "processing_status": "in.(paid,waiting_schedule,waiting_time,waiting_mapping,waiting_program,waiting_app,waiting_binding)",
+            },
             headers={**self.headers, "Prefer": "return=representation"},
-            json={"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()},
+            json={
+                "processing_status": "processing",
+                "started_at": datetime.now().astimezone().isoformat(),
+                "agent_id": self.agent_id,
+                "attempts": attempts + 1,
+                "admin_notified_at": None,
+            },
             timeout=30,
         )
         response.raise_for_status()
@@ -96,6 +119,47 @@ class QueueClient:
         )
         response.raise_for_status()
 
+    def heartbeat(self, status: str, app_status: str, schedule_allowed: bool, current_order_id=None, error=None):
+        payload = {
+            "agent_id": self.agent_id,
+            "hostname": socket.gethostname(),
+            "status": status,
+            "app_status": app_status,
+            "schedule_allowed": schedule_allowed,
+            "current_order_id": current_order_id,
+            "last_error": error,
+            "last_seen_at": datetime.now().astimezone().isoformat(),
+            "updated_at": datetime.now().astimezone().isoformat(),
+        }
+        try:
+            response = requests.post(
+                f"{self.base}/automation_agents",
+                headers={**self.headers, "Prefer": "resolution=merge-duplicates,return=minimal"},
+                json=payload,
+                timeout=30,
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            # Heartbeat must never stop order processing when an older schema
+            # is still deployed. The next heartbeat retries automatically.
+            logging.warning("Не удалось отправить heartbeat Windows-агента: %s", exc)
+
+    def recover_stale_orders(self):
+        cutoff = (datetime.now().astimezone() - timedelta(minutes=30)).isoformat()
+        response = requests.get(
+            f"{self.base}/automation_orders",
+            params={"select": "id", "processing_status": "eq.processing", "started_at": f"lt.{cutoff}"},
+            headers=self.headers,
+            timeout=30,
+        )
+        response.raise_for_status()
+        for row in response.json() or []:
+            self.update(row["id"], {
+                "processing_status": "needs_review",
+                "error_message": "Worker был перезапущен после незавершённой операции; результат требует проверки",
+            })
+            logging.warning("Старый заказ %s переведён в needs_review", row["id"])
+
 
 def in_schedule(settings: dict) -> bool:
     if not settings.get("enabled", True):
@@ -109,12 +173,19 @@ def in_schedule(settings: dict) -> bool:
 def main_window():
     windows = Desktop(backend="uia").windows(title_re=WINDOW_TITLE_RE)
     if not windows:
-        raise RuntimeError("Окно VKAccountsManager не найдено")
+        raise AppUnavailable("Окно VKAccountsManager не найдено")
     window = windows[0]
     if window.is_minimized():
         window.restore()
     window.set_focus()
     return window
+
+
+def application_available() -> bool:
+    try:
+        return bool(Desktop(backend="uia").windows(title_re=WINDOW_TITLE_RE))
+    except Exception:
+        return False
 
 
 def select_task(window, task_name: str):
@@ -190,11 +261,29 @@ def import_file(window, path: Path, manual_file: bool = False):
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
     time.sleep(0.8)
-    dialogs = [
-        w for w in Desktop(backend="uia").windows()
-        if w.window_text() and "VKAccountsManager" not in w.window_text()
-    ]
-    dialog = dialogs[-1] if dialogs else None
+    dialog = None
+    for backend in ("uia", "win32"):
+        try:
+            candidates = Desktop(backend=backend).windows(
+                title_re=r".*(Выберите файл|Choose File|Select File).*"
+            )
+            if candidates:
+                dialog = candidates[-1]
+                break
+        except Exception:
+            continue
+    if dialog is None:
+        # A few VKAccountsManager builds expose the native dialog without a
+        # localized title to UIA. Keep this fallback narrow: never select an
+        # arbitrary non-VK window such as Explorer or a context menu.
+        candidates = [
+            w for w in Desktop(backend="uia").windows()
+            if w.window_text()
+            and "VKAccountsManager" not in w.window_text()
+            and "PowerShell" not in w.window_text()
+            and "Windows PowerShell" not in w.window_text()
+        ]
+        dialog = candidates[-1] if candidates else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
@@ -220,26 +309,58 @@ def import_file(window, path: Path, manual_file: bool = False):
         else:
             raise RuntimeError("Диалог выбора файла не закрыт после ручного выбора")
     else:
-        # This is the known-working sequence from the Windows build. The
-        # complete path goes into the filename field. Navigating the folder
-        # first is unreliable on this VKAccountsManager dialog and can leave
-        # an invalid fragment in the field.
-        edits = dialog.descendants(control_type="Edit")
-        if edits:
-            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-            filename_edit.click_input()
-            filename_edit.type_keys("^a")
-            filename_edit.type_keys(str(path), with_spaces=True)
+        target = str(path)
+        target_names = {path.name.casefold(), path.stem.casefold()}
+
+        # Preferred route: when the dialog already opens in the source folder,
+        # click the exact file row. This avoids keyboard-layout and clipboard
+        # problems and guarantees that a similarly named folder is not opened.
+        file_items = []
+        for control_type in ("ListItem", "DataItem", "TreeItem"):
+            try:
+                file_items.extend(
+                    item for item in dialog.descendants(control_type=control_type)
+                    if item.window_text().strip().casefold() in target_names
+                )
+            except Exception:
+                continue
+        if file_items:
+            file_items[-1].click_input()
+            time.sleep(0.2)
         else:
-            pyautogui.hotkey("alt", "n")
-            pyperclip.copy(str(path))
-            pyautogui.hotkey("ctrl", "a")
-            pyautogui.hotkey("ctrl", "v")
+            # Fallback for a dialog opened in another folder. set_edit_text is
+            # used first because it bypasses the active keyboard layout. Only
+            # if the native control rejects it do we use the clipboard route.
+            edits = dialog.descendants(control_type="Edit")
+            if not edits:
+                raise RuntimeError("Поле имени файла в диалоге не найдено")
+            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+            accepted = False
+            try:
+                filename_edit.set_edit_text(target)
+                time.sleep(0.3)
+                value = " ".join(filename_edit.texts()).strip()
+                accepted = path.name.casefold() in value.casefold() or target.casefold() in value.casefold()
+            except Exception:
+                pass
+            if not accepted:
+                filename_edit.click_input()
+                pyperclip.copy(target)
+                pyautogui.hotkey("ctrl", "a")
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.3)
+            try:
+                value = " ".join(filename_edit.texts()).strip()
+            except Exception:
+                value = ""
+            if path.name.casefold() not in value.casefold() and target.casefold() not in value.casefold():
+                raise RuntimeError(f"Не удалось ввести путь в поле имени файла: {target}")
+
         open_button = next(
             (
                 button
                 for button in dialog.descendants(control_type="Button")
-                if button.window_text().strip().lower() in {"открыть", "open"}
+                if button.window_text().strip().casefold() in {"открыть", "open"}
             ),
             None,
         )
@@ -251,11 +372,17 @@ def import_file(window, path: Path, manual_file: bool = False):
     if not manual_file:
         # If the native dialog stayed open, the file was not accepted. Do not
         # continue to the copy step and do not send a stale result.
-        remaining = [
-            item for item in Desktop(backend="uia").windows()
-            if item.window_text() and "VKAccountsManager" not in item.window_text()
-        ]
-        if any(item.window_text() == dialog.window_text() for item in remaining):
+        remaining = []
+        for backend in ("uia", "win32"):
+            try:
+                remaining.extend(
+                    Desktop(backend=backend).windows(
+                        title_re=r".*(Выберите файл|Choose File|Select File).*"
+                    )
+                )
+            except Exception:
+                continue
+        if remaining:
             raise RuntimeError(f"Файл не был открыт в VKAccountsManager: {path.name}")
     deadline = time.time() + 8
     while time.time() < deadline:
@@ -275,7 +402,7 @@ def import_file(window, path: Path, manual_file: bool = False):
             logging.info("Импорт подтверждён по изменению таблицы (%s пикселей)", changed)
             return
         time.sleep(0.5)
-    raise RuntimeError("Файл выбран, но аккаунты не появились в таблице VKAccountsManager")
+    raise ResultVerificationError("Файл выбран, но аккаунты не появились в таблице VKAccountsManager")
 
 
 def find_menu_item(title: str):
@@ -464,7 +591,7 @@ def copy_imported_accounts(window, selected_count: int) -> str:
     result = copy_result(window)
     result_count = sum(1 for line in result.splitlines() if line.strip())
     if result_count < selected_count:
-        raise RuntimeError(
+        raise ResultVerificationError(
             f"Скопировано аккаунтов меньше ожидаемого: {result_count} из {selected_count}"
         )
     return result
@@ -513,7 +640,7 @@ def copy_result(window) -> str:
     context_action(window, rows, "Скопировать аккаунты в буфер обмена")
     result = pyperclip.paste()
     if not result.strip():
-        raise RuntimeError("VKAccountsManager скопировал пустой результат")
+        raise ResultVerificationError("VKAccountsManager скопировал пустой результат")
     return result
 
 
@@ -543,48 +670,27 @@ def download_sources(order: dict, inbox: Path, shop_api_key: str):
     return paths
 
 
-def notify(token: str, chat_id: int, text: str):
-    if not token or not chat_id:
-        return
-    requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=30).raise_for_status()
-
-
-def notify_owner(token: str, text: str):
-    owner_value = os.getenv("TELEGRAM_OWNER_ID") or os.getenv("OWNER_ID")
-    if not owner_value:
-        logging.warning("OWNER_ID не задан; уведомление владельцу не отправлено")
-        return
-    notify(token, int(owner_value), text)
-
-
-def send_document(token: str, chat_id: int, path: Path):
-    with path.open("rb") as stream:
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/sendDocument",
-            data={"chat_id": chat_id},
-            files={"document": (path.name, stream, "text/plain")},
-            timeout=120,
-        )
-    response.raise_for_status()
-
-
 def process_one(
     client: QueueClient,
     order: dict,
     inbox: Path,
     run_task: bool,
-    telegram_token: str,
     shop_api_key: str,
     local_files=None,
     manual_file: bool = False,
+    red_mode: str = "confirm",
 ):
     order_id = order["id"]
     employee_id = int(order["employee_id"])
-    client.update(order_id, {"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()})
+    client.update(order_id, {
+        "processing_status": "processing",
+        "started_at": datetime.now().astimezone().isoformat(),
+        "agent_id": client.agent_id,
+    })
     try:
         binding = client.binding(employee_id, order["ad_method"])
         if not binding:
-            raise RuntimeError(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
+            raise WaitingBinding(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
         paths = [Path(path) for path in local_files] if local_files else download_sources(order, inbox, shop_api_key)
         for path in paths:
             if not path.is_file():
@@ -600,44 +706,43 @@ def process_one(
             result_text = copy_imported_accounts(window, selected_count)
         result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
         result_path.write_text(result_text, encoding="utf-8")
-        send_document(telegram_token, employee_id, result_path)
         cleanup_error = None
-        try:
-            delete_red_rows(window)
-        except Exception as exc:
-            cleanup_error = str(exc)
-            logging.exception("Ошибка удаления красных строк в заказе %s", order_id)
+        if red_mode == "automatic":
+            try:
+                delete_red_rows(window)
+            except Exception as exc:
+                cleanup_error = str(exc)
+                logging.exception("Ошибка удаления красных строк в заказе %s", order_id)
         client.update(order_id, {
-            "processing_status": "completed",
-            "delivery_status": "sent",
+            "processing_status": "waiting_delivery",
+            "delivery_status": "not_sent",
             "task_binding_id": binding["id"],
-            "result_files": [{"filename": result_path.name, "path": str(result_path)}],
-            "completed_at": datetime.now().astimezone().isoformat(),
-            "delivered_at": datetime.now().astimezone().isoformat(),
+            "result_files": [{"filename": result_path.name, "path": str(result_path), "records": selected_count}],
+            "result_filename": result_path.name,
+            "result_content_base64": base64.b64encode(result_path.read_bytes()).decode("ascii"),
             "error_message": cleanup_error,
         })
-        message = (
-            "Обработанный файл из VKAccountsManager отправлен в Telegram."
-            if run_task
-            else "Новый заказ добавлен в VKAccountsManager; файл со скопированными аккаунтами отправлен в Telegram."
-        )
-        notify(telegram_token, employee_id, message)
-        notify_owner(
-            telegram_token,
-            f"Файл отправлен сотруднику. Заказ: {order_id}; сотрудник: {employee_id}.",
-        )
-        if cleanup_error:
-            notify_owner(
-                telegram_token,
-                f"Файл отправлен, но красные строки не удалены автоматически. Заказ: {order_id}; причина: {cleanup_error}",
-            )
+        logging.info("Результат заказа %s передан Railway для доставки", order_id)
+        return True
+    except WaitingBinding as exc:
+        logging.warning("Заказ %s ожидает привязку: %s", order_id, exc)
+        client.update(order_id, {"processing_status": "waiting_binding", "error_message": str(exc)[:1000]})
+        return False
+    except AppUnavailable as exc:
+        logging.warning("Заказ %s ожидает VKAccountsManager: %s", order_id, exc)
+        client.update(order_id, {"processing_status": "waiting_app", "error_message": str(exc)[:1000]})
+        return False
+    except ResultVerificationError as exc:
+        logging.exception("Результат заказа %s невозможно подтвердить", order_id)
+        client.update(order_id, {"processing_status": "needs_review", "error_message": str(exc)[:1000]})
+        return False
     except Exception as exc:
         logging.exception("Ошибка заказа %s", order_id)
         client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})
-        notify(telegram_token, employee_id, f"Не удалось обработать файл в VKAccountsManager: {exc}")
+        return False
 
 
-def collect_result(client: QueueClient, order: dict, inbox: Path, telegram_token: str):
+def collect_result(client: QueueClient, order: dict, inbox: Path):
     order_id = order["id"]
     employee_id = int(order["employee_id"])
     try:
@@ -651,24 +756,35 @@ def collect_result(client: QueueClient, order: dict, inbox: Path, telegram_token
         result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
         result_path.parent.mkdir(parents=True, exist_ok=True)
         result_path.write_text(result_text, encoding="utf-8")
-        send_document(telegram_token, employee_id, result_path)
         client.update(order_id, {
-            "processing_status": "completed",
-            "delivery_status": "sent",
+            "processing_status": "waiting_delivery",
+            "delivery_status": "not_sent",
             "task_binding_id": binding["id"],
             "result_files": [{"filename": result_path.name, "path": str(result_path)}],
-            "completed_at": datetime.now().astimezone().isoformat(),
-            "delivered_at": datetime.now().astimezone().isoformat(),
+            "result_filename": result_path.name,
+            "result_content_base64": base64.b64encode(result_path.read_bytes()).decode("ascii"),
             "error_message": None,
         })
-        notify(telegram_token, employee_id, "Обработанный файл из VKAccountsManager отправлен в Telegram.")
-        notify_owner(
-            telegram_token,
-            f"Обработанный файл отправлен сотруднику. Заказ: {order_id}; сотрудник: {employee_id}.",
-        )
+        logging.info("Результат заказа %s передан Railway для доставки", order_id)
     except Exception as exc:
         logging.exception("Ошибка выдачи результата %s", order_id)
         client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})
+
+
+def acquire_single_instance():
+    """Prevent two Windows workers from manipulating one VK Manager window."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    name = "Global\\VKAccountsManagerAutomationWorker"
+    handle = ctypes.windll.kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        raise RuntimeError("Не удалось создать блокировку единственного Windows-агента")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        ctypes.windll.kernel32.CloseHandle(handle)
+        raise RuntimeError("Windows-агент уже запущен в другом окне")
+    return handle
 
 
 def main():
@@ -692,42 +808,68 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
         stream=sys.stdout,
     )
+    _mutex = acquire_single_instance()
     url = os.environ["SUPABASE_URL"]
-    key = os.environ["SUPABASE_SERVICE_KEY"]
-    client = QueueClient(url, key)
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    key = os.getenv("SUPABASE_WORKER_KEY") or os.getenv("SUPABASE_SERVICE_KEY")
+    if not key:
+        raise RuntimeError("Не задан SUPABASE_WORKER_KEY или SUPABASE_SERVICE_KEY")
+    agent_id = os.getenv("WINDOWS_AGENT_ID") or socket.gethostname()
+    client = QueueClient(url, key, agent_id)
+    if not args.force_order and not args.collect_order:
+        client.recover_stale_orders()
     shop_api_key = os.getenv("SHOP_API_KEY", "").strip().strip('"').strip("'")
     if args.force_order:
         order = client.order(args.force_order)
         if not order:
             raise RuntimeError(f"Заявка не найдена: {args.force_order}")
-        if not args.local_files:
-            raise RuntimeError("Для --force-order укажите хотя бы один --file")
-        process_one(client, order, args.inbox, args.run_task, token, shop_api_key, args.local_files, args.manual_file)
+        if not args.local_files and not order.get("source_files"):
+            raise RuntimeError("Для --force-order укажите --file или сохранённый исходный файл в заказе")
+        settings = client.settings()
+        success = process_one(
+            client, order, args.inbox, args.run_task, shop_api_key,
+            args.local_files, args.manual_file, settings.get("red_item_deletion_mode", "confirm")
+        )
+        if not success:
+            raise SystemExit(1)
         return
     if args.collect_order:
         order = client.order(args.collect_order)
         if not order:
             raise RuntimeError(f"Заявка не найдена: {args.collect_order}")
-        collect_result(client, order, args.inbox, token)
+        collect_result(client, order, args.inbox)
         return
     while True:
         settings = client.settings()
+        allowed = in_schedule(settings)
+        app_status = "available" if application_available() else "unavailable"
+        client.heartbeat("online", app_status, allowed)
         if not settings.get("enabled", True):
             logging.info("Автоматизация отключена в настройках")
-        elif not in_schedule(settings):
+        elif not allowed:
             logging.info("Вне окна обработки; заявки сохраняются и будут обработаны после 15:00 по Europe/Kyiv")
         else:
             order = client.next_order()
             if order:
-                if client.claim(order["id"]):
-                    process_one(client, order, args.inbox, args.run_task, token, shop_api_key, manual_file=args.manual_file)
+                binding = client.binding(int(order["employee_id"]), order["ad_method"])
+                if not binding:
+                    client.update(order["id"], {"processing_status": "waiting_binding", "error_message": "Не найдена активная привязка задания"})
+                    logging.warning("Заказ %s ожидает привязку задания", order["id"])
+                elif app_status != "available":
+                    client.update(order["id"], {"processing_status": "waiting_app", "error_message": "VKAccountsManager недоступен"})
+                    logging.warning("Заказ %s ожидает запуска VKAccountsManager", order["id"])
+                elif client.claim(order["id"], int(order.get("attempts") or 0)):
+                    client.heartbeat("busy", "available", allowed, order["id"])
+                    process_one(
+                        client, order, args.inbox, args.run_task, shop_api_key,
+                        manual_file=args.manual_file, red_mode=settings.get("red_item_deletion_mode", "confirm")
+                    )
+                    client.heartbeat("online", "available", allowed)
                 else:
                     logging.info("Заявка уже обрабатывается другим агентом: %s", order["id"])
             else:
                 logging.info("Ожидание новых заявок")
         if args.once:
-            if not in_schedule(settings):
+            if not allowed:
                 print("Заявки сохраняются. Обработка начнётся после 15:00 по Europe/Kyiv.")
             return
         time.sleep(max(5, args.poll_seconds))
