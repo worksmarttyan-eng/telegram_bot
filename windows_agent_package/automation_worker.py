@@ -1,0 +1,180 @@
+"""Windows queue worker for VKAccountsManager.
+
+The first execution mode imports a queued file into the configured task and
+stops for review. Automatic task start is opt-in with --run-task because it
+changes state in VKAccountsManager.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import time
+from datetime import datetime, time as dt_time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pyautogui
+import pyperclip
+import requests
+from pywinauto import Desktop
+
+WINDOW_TITLE_RE = r"VKAccountsManager.*"
+KYIV = ZoneInfo("Europe/Kyiv")
+
+
+class QueueClient:
+    def __init__(self, url: str, key: str):
+        self.base = url.rstrip("/") + "/rest/v1"
+        self.headers = {
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
+
+    def settings(self):
+        response = requests.get(f"{self.base}/automation_settings?select=*&limit=1", headers=self.headers, timeout=30)
+        response.raise_for_status()
+        return (response.json() or [{}])[0]
+
+    def next_order(self):
+        params = {
+            "select": "*",
+            "processing_status": "eq.waiting_schedule",
+            "order": "created_at.asc",
+            "limit": "1",
+        }
+        response = requests.get(f"{self.base}/automation_orders", params=params, headers=self.headers, timeout=30)
+        response.raise_for_status()
+        return (response.json() or [None])[0]
+
+    def binding(self, employee_id: int, ad_method: str):
+        params = {"select": "*", "employee_id": f"eq.{employee_id}", "ad_method": f"eq.{ad_method}", "active": "eq.true", "limit": "1"}
+        response = requests.get(f"{self.base}/automation_task_bindings", params=params, headers=self.headers, timeout=30)
+        response.raise_for_status()
+        return (response.json() or [None])[0]
+
+    def update(self, order_id: str, values: dict):
+        response = requests.patch(
+            f"{self.base}/automation_orders",
+            params={"id": f"eq.{order_id}"},
+            headers={**self.headers, "Prefer": "return=minimal"},
+            json=values,
+            timeout=30,
+        )
+        response.raise_for_status()
+
+
+def in_schedule(settings: dict) -> bool:
+    if not settings.get("enabled", True):
+        return False
+    now = datetime.now(KYIV).time()
+    start = dt_time.fromisoformat(str(settings.get("processing_start", "15:00:00")))
+    end = dt_time.fromisoformat(str(settings.get("processing_end", "23:59:59")))
+    return start <= now <= end
+
+
+def main_window():
+    windows = Desktop(backend="uia").windows(title_re=WINDOW_TITLE_RE)
+    if not windows:
+        raise RuntimeError("Окно VKAccountsManager не найдено")
+    window = windows[0]
+    if window.is_minimized():
+        window.restore()
+    window.set_focus()
+    return window
+
+
+def select_task(window, task_name: str):
+    matches = [c for c in window.descendants(control_type="MenuItem") if c.window_text().strip() == task_name]
+    if not matches:
+        raise RuntimeError(f"Вкладка задачи не найдена: {task_name}")
+    matches[0].click_input()
+    time.sleep(1)
+
+
+def import_file(window, path: Path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        raise RuntimeError(f"Файл пустой: {path.name}")
+    pyperclip.copy(text)
+    window.set_focus()
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(1)
+
+
+def download_sources(order: dict, inbox: Path):
+    target = inbox / str(order["id"])
+    target.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for item in order.get("source_files") or []:
+        filename = Path(item.get("filename", "source.txt")).name
+        response = requests.get(item["url"], timeout=120)
+        response.raise_for_status()
+        path = target / filename
+        path.write_bytes(response.content)
+        paths.append(path)
+    if not paths:
+        raise RuntimeError("У заказа нет исходных файлов")
+    return paths
+
+
+def notify(token: str, chat_id: int, text: str):
+    if not token or not chat_id:
+        return
+    requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=30).raise_for_status()
+
+
+def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str):
+    order_id = order["id"]
+    employee_id = int(order["employee_id"])
+    client.update(order_id, {"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()})
+    try:
+        binding = client.binding(employee_id, order["ad_method"])
+        if not binding:
+            raise RuntimeError(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
+        paths = download_sources(order, inbox)
+        window = main_window()
+        select_task(window, binding["task_name"])
+        for path in paths:
+            import_file(window, path)
+        if run_task:
+            raise RuntimeError("Автозапуск задачи ещё не включён для первого теста")
+        client.update(order_id, {
+            "processing_status": "needs_review",
+            "task_binding_id": binding["id"],
+            "error_message": "Файл импортирован в VKAccountsManager; требуется ручная проверка первого запуска.",
+        })
+        notify(telegram_token, employee_id, "Файл загружен в VKAccountsManager и ожидает проверки первого запуска.")
+    except Exception as exc:
+        logging.exception("Ошибка заказа %s", order_id)
+        client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})
+        notify(telegram_token, employee_id, f"Не удалось обработать файл в VKAccountsManager: {exc}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Очередь файлов для VKAccountsManager")
+    parser.add_argument("--once", action="store_true", help="обработать одно задание и завершиться")
+    parser.add_argument("--run-task", action="store_true", help="зарезервировано для подтверждённого автозапуска")
+    parser.add_argument("--poll-seconds", type=int, default=30)
+    parser.add_argument("--inbox", type=Path, default=Path("automation_inbox"))
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    url = os.environ["SUPABASE_URL"]
+    key = os.environ["SUPABASE_SERVICE_KEY"]
+    client = QueueClient(url, key)
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    while True:
+        settings = client.settings()
+        order = client.next_order() if in_schedule(settings) else None
+        if order:
+            process_one(client, order, args.inbox, args.run_task, token)
+        elif args.once:
+            return
+        else:
+            time.sleep(max(5, args.poll_seconds))
+
+
+if __name__ == "__main__":
+    main()
