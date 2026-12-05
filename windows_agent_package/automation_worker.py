@@ -181,7 +181,11 @@ def import_file(window, path: Path):
     # still waiting for the native dialog action.
     deadline = time.time() + 10
     while time.time() < deadline:
-        if not dialog.exists():
+        try:
+            # UIAWrapper has no exists() method. Reading its title is a
+            # portable way to detect that the native dialog disappeared.
+            dialog.window_text()
+        except Exception:
             break
         time.sleep(0.25)
     time.sleep(1)
