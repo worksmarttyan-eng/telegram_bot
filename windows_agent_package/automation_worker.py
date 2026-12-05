@@ -147,16 +147,33 @@ def import_file(window, path: Path):
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
-    # The dialog is native and VKAccountsManager sometimes exposes a stale
-    # UIA wrapper.  Use the standard Windows keyboard route instead of
-    # holding that wrapper while waiting: Alt+N focuses "File name", then the
-    # full path is pasted and Enter activates Open.
+    # The dialog is native. Select the bottom-most Edit control because the
+    # other Edit is usually the Search box, then type into the actual
+    # filename field. This avoids the unreliable clipboard/Alt+N route.
     dialog.set_focus()
-    pyautogui.hotkey("alt", "n")
-    pyperclip.copy(str(path))
-    pyautogui.hotkey("ctrl", "a")
-    pyautogui.hotkey("ctrl", "v")
-    pyautogui.press("enter")
+    edits = dialog.descendants(control_type="Edit")
+    if edits:
+        filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+        filename_edit.click_input()
+        filename_edit.type_keys("^a")
+        filename_edit.type_keys(str(path), with_spaces=True)
+    else:
+        pyautogui.hotkey("alt", "n")
+        pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.hotkey("ctrl", "v")
+    open_button = next(
+        (
+            button
+            for button in dialog.descendants(control_type="Button")
+            if button.window_text().strip().lower() in {"открыть", "open"}
+        ),
+        None,
+    )
+    if open_button is not None:
+        open_button.click_input()
+    else:
+        pyautogui.press("enter")
     # Give the importer time to read the file, but never poll a stale dialog
     # wrapper.  The next loop checks the actual table contents.
     time.sleep(2)
