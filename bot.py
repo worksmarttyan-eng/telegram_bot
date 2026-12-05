@@ -200,6 +200,7 @@ async def deliver_automation_results(bot: Bot):
     if not os.getenv("SUPABASE_SERVICE_KEY"):
         logging.error("SUPABASE_SERVICE_KEY не задан: доставка результатов автоматизации отключена")
         return
+    logging.info("Automation delivery loop started")
     while True:
         try:
             rows = server_rest_request(
@@ -213,6 +214,7 @@ async def deliver_automation_results(bot: Bot):
                     "limit": "10",
                 },
             ) or []
+            logging.info("Automation delivery queue checked: %s order(s) ready", len(rows))
             for order in rows:
                 order_id = order["id"]
                 claimed = server_rest_request(
@@ -226,6 +228,7 @@ async def deliver_automation_results(bot: Bot):
                     payload={"delivery_status": "sending"},
                 ) or []
                 if not claimed:
+                    logging.info("Automation delivery claim skipped: %s", order_id)
                     continue
                 try:
                     payload = order.get("result_content_base64")
@@ -233,10 +236,18 @@ async def deliver_automation_results(bot: Bot):
                     if not payload:
                         raise RuntimeError("В очереди отсутствует подтверждённый результат")
                     content = base64.b64decode(payload, validate=True)
+                    logging.info(
+                        "Sending automation result: order=%s recipient=%s filename=%s bytes=%s",
+                        order_id,
+                        order["employee_id"],
+                        filename,
+                        len(content),
+                    )
                     await bot.send_document(
                         int(order["employee_id"]),
                         BufferedInputFile(content, filename=filename),
                     )
+                    logging.info("Telegram accepted automation result: %s", order_id)
                     final_status = "needs_review" if order.get("error_message") else "completed"
                     delivery_update = {
                         "processing_status": final_status,
@@ -257,6 +268,7 @@ async def deliver_automation_results(bot: Bot):
                         else "Файл отправлен, но заказ требует проверки администратора."
                     )
                     await bot.send_message(int(order["employee_id"]), text)
+                    logging.info("Automation delivery completed: %s", order_id)
                 except Exception as exc:
                     logging.exception("Ошибка доставки результата %s", order_id)
                     server_rest_request(
