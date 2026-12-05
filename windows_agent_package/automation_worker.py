@@ -142,8 +142,8 @@ def import_file(window, path: Path):
 def find_menu_item(title: str):
     for backend in ("uia", "win32"):
         try:
-            for popup in Desktop(backend=backend).windows():
-                for item in popup.descendants(control_type="MenuItem"):
+            for popup in Desktop(backend=backend).windows(class_name="#32768"):
+                for item in popup.descendants():
                     if item.window_text().strip() == title:
                         return item
         except Exception:
@@ -154,8 +154,8 @@ def find_menu_item(title: str):
 def find_menu_item_contains(words):
     for backend in ("uia", "win32"):
         try:
-            for popup in Desktop(backend=backend).windows():
-                for item in popup.descendants(control_type="MenuItem"):
+            for popup in Desktop(backend=backend).windows(class_name="#32768"):
+                for item in popup.descendants():
                     label = item.window_text().strip().lower()
                     if any(word in label for word in words):
                         return item
@@ -169,8 +169,8 @@ def find_menu_item_candidates(*candidates):
     # Prefer the exact VK Talker file importer.
     for backend in ("uia", "win32"):
         try:
-            for popup in Desktop(backend=backend).windows():
-                for item in popup.descendants(control_type="MenuItem"):
+            for popup in Desktop(backend=backend).windows(class_name="#32768"):
+                for item in popup.descendants():
                     label = item.window_text().strip().lower()
                     if any(candidate == label for candidate in normalized):
                         return item
