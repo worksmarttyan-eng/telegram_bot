@@ -965,6 +965,10 @@ def process_one(
                 raise RuntimeError(f"Локальный файл не найден: {path}")
         window = main_window()
         select_task(window, binding["task_name"])
+        # Remove only red rows from this employee's selected task before the
+        # new order is imported. The tested detector is limited to this task's
+        # account table; working and blue-selected rows are not touched.
+        delete_red_rows(window)
         for path in paths:
             import_file(window, path, manual_file=manual_file)
         selected_count = sum(source_record_count(path) for path in paths)

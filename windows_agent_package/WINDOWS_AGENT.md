@@ -54,3 +54,6 @@ py -3.13 .\automation_worker.py --force-order "ID_ЗАКАЗА" --delete-red-row
 ```powershell
 py -3.13 .\automation_worker.py --force-order "ID_ЗАКАЗА" --delete-red-rows-test --confirm-red-delete
 ```
+
+После успешного теста обычный режим воркера автоматически удаляет красные
+строки выбранного задания непосредственно перед импортом нового заказа.
