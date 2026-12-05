@@ -29,6 +29,11 @@ SHOP_API_KEY = os.getenv("SHOP_API_KEY", "")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 SUPABASE_SERVER_KEY = os.getenv("SUPABASE_SERVICE_KEY") or SUPABASE_KEY
+AUTOMATION_TEST_EMPLOYEE_ID = int(os.getenv("AUTOMATION_TEST_EMPLOYEE_ID", "8689272146"))
+AUTOMATION_TEST_ACCOUNT_LINE = os.getenv(
+    "AUTOMATION_TEST_ACCOUNT_LINE",
+    "100000000001:TEST_PASSWORD_01:Mozilla/5.0_(Windows_NT_10.0;_Win64;_x64):test_profile_01",
+).strip()
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Не заданы SUPABASE_URL и SUPABASE_KEY")
 cloud_db = create_client(SUPABASE_URL, SUPABASE_KEY)
@@ -163,6 +168,40 @@ def enqueue_automation_order(purchase_request_id: str, employee_id: int, ad_meth
     if not data.get("success"):
         raise RuntimeError(data.get("message", "automation order was not created"))
     return data.get("order")
+
+
+def create_automation_test_order(ad_method: str):
+    """Create one owner-only MQ19 test job without creating a purchase."""
+    if ad_method not in {"1.0", "2.0"}:
+        raise ValueError("Для теста доступен метод 1.0 или 2.0")
+    if not AUTOMATION_TEST_ACCOUNT_LINE:
+        raise RuntimeError("AUTOMATION_TEST_ACCOUNT_LINE пустой")
+    filename = f"Worker_Test_MQ19_{ad_method.replace('.', '_')}_1pcs.txt"
+    content = (AUTOMATION_TEST_ACCOUNT_LINE + "\n").encode("utf-8")
+    source_files = [{
+        "filename": filename,
+        "content_base64": base64.b64encode(content).decode("ascii"),
+        "test_mode": True,
+    }]
+    external_order_id = f"TEST-MQ19-{uuid.uuid4().hex[:12]}"
+    rows = server_rest_request(
+        "POST",
+        "automation_orders",
+        payload={
+            "employee_id": AUTOMATION_TEST_EMPLOYEE_ID,
+            "buyer_name": "Тест воркера MQ19",
+            "ad_method": ad_method,
+            "quantity": 1,
+            "source_files": source_files,
+            "processing_status": "paid",
+            "delivery_status": "not_sent",
+            "external_order_id": external_order_id,
+        },
+        extra_headers={"Prefer": "return=representation"},
+    ) or []
+    if not rows:
+        raise RuntimeError("Тестовый заказ не добавлен в очередь")
+    return rows[0]
 
 
 def automation_snapshot():
@@ -361,7 +400,7 @@ async def deliver_automation_results(bot: Bot):
                 "GET",
                 "automation_orders",
                 params={
-                    "select": "id,employee_id,processing_status,delivery_status,error_message,delivery_error,result_filename,result_content_base64",
+                    "select": "id,employee_id,processing_status,delivery_status,error_message,delivery_error,result_filename,result_content_base64,external_order_id",
                     "processing_status": "eq.waiting_delivery",
                     "delivery_status": "in.(not_sent,error)",
                     "order": "created_at.asc",
@@ -398,16 +437,25 @@ async def deliver_automation_results(bot: Bot):
                         filename,
                         len(content),
                     )
-                    await bot.send_document(
-                        int(order["employee_id"]),
-                        BufferedInputFile(content, filename=filename),
-                    )
-                    logging.info("Telegram accepted automation result: %s", order_id)
+                    is_test_order = str(order.get("external_order_id") or "").startswith("TEST-MQ19-")
                     buyer_id = int(order["employee_id"])
-                    if OWNER_ID and OWNER_ID != buyer_id:
+                    if not is_test_order:
+                        await bot.send_document(
+                            buyer_id,
+                            BufferedInputFile(content, filename=filename),
+                        )
+                        logging.info("Telegram accepted automation result: %s", order_id)
+                    if OWNER_ID and (is_test_order or OWNER_ID != buyer_id):
+                        owner_caption = (
+                            "🧪 Результат теста воркера MQ19\n"
+                            f"Метод: {order.get('external_order_id')}\n"
+                            "Файл сформирован после очистки красных строк и импорта."
+                            if is_test_order else None
+                        )
                         await bot.send_document(
                             OWNER_ID,
                             BufferedInputFile(content, filename=filename),
+                            caption=owner_caption,
                         )
                         logging.info("Telegram accepted owner copy: %s", order_id)
                     final_status = "needs_review" if order.get("error_message") else "completed"
@@ -424,12 +472,18 @@ async def deliver_automation_results(bot: Bot):
                     server_rest_request(
                         "PATCH", "automation_orders", params={"id": f"eq.{order_id}"}, payload=delivery_update
                     )
-                    text = (
-                        "Ваш заказ обработан. Итоговый файл прикреплён к сообщению."
-                        if final_status == "completed"
-                        else "Файл отправлен, но заказ требует проверки администратора."
-                    )
-                    await bot.send_message(int(order["employee_id"]), text)
+                    if is_test_order:
+                        await bot.send_message(
+                            OWNER_ID,
+                            "🧪 Тест воркера MQ19 завершён. Результат отправлен владельцу в этом чате.",
+                        )
+                    else:
+                        text = (
+                            "Ваш заказ обработан. Итоговый файл прикреплён к сообщению."
+                            if final_status == "completed"
+                            else "Файл отправлен, но заказ требует проверки администратора."
+                        )
+                        await bot.send_message(int(order["employee_id"]), text)
                     logging.info("Automation delivery completed: %s", order_id)
                 except Exception as exc:
                     logging.exception("Ошибка доставки результата %s", order_id)
@@ -812,8 +866,17 @@ def automation_keyboard():
         [InlineKeyboardButton(text="Очередь", callback_data="automation:queue")],
         [InlineKeyboardButton(text="Привязки", callback_data="automation:bindings")],
         [InlineKeyboardButton(text="Статистика", callback_data="automation:stats")],
+        [InlineKeyboardButton(text="🧪 Тест воркера MQ19", callback_data="automation:test")],
         [InlineKeyboardButton(text="Пауза", callback_data="automation:pause"),
          InlineKeyboardButton(text="Возобновить", callback_data="automation:resume")],
+    ])
+
+
+def automation_test_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="MQ19 · 1.0", callback_data="automation_test:1.0"),
+         InlineKeyboardButton(text="MQ19 · 2.0", callback_data="automation_test:2.0")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="automation_test:back")],
     ])
 
 
@@ -884,6 +947,13 @@ async def automation_menu_action(callback: CallbackQuery):
         return
     action = callback.data.split(":", 1)[1]
     try:
+        if action == "test":
+            await callback.message.edit_text(
+                "🧪 Тест воркера для MQ19\nВыберите привязку задания:",
+                reply_markup=automation_test_keyboard(),
+            )
+            await callback.answer()
+            return
         if action == "pause":
             result = cloud_db.rpc("set_automation_settings", {"p_owner_id": OWNER_ID, "p_enabled": False}).execute().data or {}
             if not result.get("success"):
@@ -903,6 +973,41 @@ async def automation_menu_action(callback: CallbackQuery):
         await callback.answer("Обновлено")
     except Exception as exc:
         logging.exception("Ошибка меню автоматизации")
+        await callback.answer(str(exc)[:180], show_alert=True)
+
+
+@router.callback_query(F.data.startswith("automation_test:"))
+async def automation_test_action(callback: CallbackQuery):
+    if callback.from_user.id != OWNER_ID:
+        await callback.answer("Недоступно", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    if action == "back":
+        try:
+            snapshot = automation_snapshot()
+            await callback.message.edit_text(
+                automation_snapshot_text(snapshot),
+                reply_markup=automation_keyboard(),
+            )
+            await callback.answer()
+        except Exception as exc:
+            await callback.answer(str(exc)[:180], show_alert=True)
+        return
+    if action not in {"1.0", "2.0"}:
+        await callback.answer("Неизвестный тестовый метод", show_alert=True)
+        return
+    try:
+        order = create_automation_test_order(action)
+        await callback.message.edit_text(
+            "🧪 Тестовый заказ MQ19 добавлен в очередь.\n"
+            f"Метод: {action}\n"
+            f"ID задания: {order['id']}\n\n"
+            "Оставьте воркер запущенным. После обработки результат придёт владельцу в этот чат.",
+            reply_markup=automation_keyboard(),
+        )
+        await callback.answer("Тест добавлен в очередь")
+    except Exception as exc:
+        logging.exception("Не удалось создать тестовый заказ MQ19")
         await callback.answer(str(exc)[:180], show_alert=True)
 
 
@@ -1064,7 +1169,12 @@ async def owner_report(message: Message):
     automation_orders = server_rest_request(
         "GET",
         "automation_orders",
-        params={"select": "employee_id,ad_method,quantity", "limit": "1000"},
+        params={
+            "select": "employee_id,ad_method,quantity,processing_status,delivery_status,external_order_id",
+            "processing_status": "eq.completed",
+            "delivery_status": "eq.sent",
+            "limit": "1000",
+        },
     ) or []
     totals = {}
     quantities = {}
@@ -1074,6 +1184,8 @@ async def owner_report(message: Message):
         totals[employee_id] = totals.get(employee_id, 0) + float(purchase["amount"])
         quantities[employee_id] = quantities.get(employee_id, 0) + int(purchase.get("quantity") or 1)
     for order in automation_orders:
+        if str(order.get("external_order_id") or "").startswith("TEST-MQ19-"):
+            continue
         method = order.get("ad_method")
         if method not in {"1.0", "2.0"}:
             continue
