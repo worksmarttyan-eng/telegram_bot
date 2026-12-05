@@ -786,6 +786,37 @@ def copy_imported_accounts(window, selected_count: int) -> str:
     return result
 
 
+def red_row_groups_in_task(window):
+    """Return red row bands detected only inside the current task table."""
+    window.set_focus()
+    time.sleep(0.25)
+    rows = account_list(window)
+    rect = rows.rectangle()
+    screenshot = ImageGrab.grab(
+        bbox=(rect.left, rect.top, rect.right, rect.bottom)
+    )
+    groups = detect_red_rows(
+        screenshot,
+        max(80, int(screenshot.width * 0.12)),
+    )
+    return rect, groups
+
+
+def probe_red_rows(window) -> int:
+    """Diagnose red rows without selecting, deleting, importing, or copying."""
+    rect, groups = red_row_groups_in_task(window)
+    logging.info(
+        "Пробная проверка красных строк: найдено %s; область таблицы %sx%s",
+        len(groups),
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    )
+    for index, (start, end) in enumerate(groups, 1):
+        logging.info("Красная строка %s: y=%s..%s внутри таблицы", index, start, end)
+    logging.info("Пробный режим завершён: никаких изменений в VKAccountsManager не выполнено")
+    return len(groups)
+
+
 def delete_red_rows(window, max_passes: int = 30) -> int:
     """Delete only visibly red rows from the currently selected task.
 
@@ -794,18 +825,9 @@ def delete_red_rows(window, max_passes: int = 30) -> int:
     being interpreted as accounts belonging to the current task.
     """
     window.set_focus()
-    time.sleep(0.25)
     deleted_total = 0
     for _ in range(max_passes):
-        rows = account_list(window)
-        rect = rows.rectangle()
-        screenshot = ImageGrab.grab(
-            bbox=(rect.left, rect.top, rect.right, rect.bottom)
-        )
-        groups = detect_red_rows(
-            screenshot,
-            max(80, int(screenshot.width * 0.12)),
-        )
+        rect, groups = red_row_groups_in_task(window)
         if not groups:
             if deleted_total == 0:
                 logging.info("В текущем задании красных строк не найдено")
@@ -943,10 +965,6 @@ def process_one(
                 raise RuntimeError(f"Локальный файл не найден: {path}")
         window = main_window()
         select_task(window, binding["task_name"])
-        # Clean the selected employee task before importing the new order.
-        # The cleanup is limited to rows detected as red inside this task's
-        # account list; working rows and other tasks are not touched.
-        delete_red_rows(window)
         for path in paths:
             import_file(window, path, manual_file=manual_file)
         selected_count = sum(source_record_count(path) for path in paths)
@@ -1044,6 +1062,11 @@ def main():
     parser.add_argument("--run-task", action="store_true", help="после импорта запустить задачу и отправить результат")
     parser.add_argument("--manual-file", action="store_true", help="после открытия диалога выбрать файл вручную")
     parser.add_argument("--force-order", help="принудительно обработать конкретную заявку")
+    parser.add_argument(
+        "--probe-red-rows",
+        action="store_true",
+        help="выбрать задание и только проверить красные строки, без удаления и импорта",
+    )
     parser.add_argument("--collect-order", help="скопировать готовый результат и отправить его сотруднику")
     parser.add_argument("--file", action="append", dest="local_files", help="локальный файл для --force-order; можно указать несколько")
     parser.add_argument("--poll-seconds", type=int, default=30)
@@ -1073,6 +1096,16 @@ def main():
         order = client.order(args.force_order)
         if not order:
             raise RuntimeError(f"Заявка не найдена: {args.force_order}")
+        if args.probe_red_rows:
+            binding = client.binding(int(order["employee_id"]), order["ad_method"])
+            if not binding:
+                raise RuntimeError(
+                    f"Не найдена активная привязка для {order['employee_id']}/{order['ad_method']}"
+                )
+            window = main_window()
+            select_task(window, binding["task_name"])
+            probe_red_rows(window)
+            return
         if not args.local_files and not order.get("source_files"):
             raise RuntimeError("Для --force-order укажите --file или сохранённый исходный файл в заказе")
         settings = client.settings()
