@@ -112,14 +112,19 @@ def main_window():
 
 
 def select_task(window, task_name: str):
-    # Searching every MenuItem traverses the whole account grid and can take
-    # 10–15 seconds on a large task. Task tabs are exposed as TabItem in the
-    # UIA tree, so search that small collection first.
-    matches = [c for c in window.descendants(control_type="TabItem") if c.window_text().strip() == task_name]
-    if not matches:
-        # Compatibility fallback for older builds that expose task tabs as
-        # MenuItem.
-        matches = [c for c in window.descendants(control_type="MenuItem") if c.window_text().strip() == task_name]
+    # Direct lookup avoids traversing the whole account grid, which can take
+    # 10–15 seconds on a large task.
+    try:
+        tab = window.child_window(title=task_name, control_type="TabItem")
+        if tab.exists(timeout=2):
+            tab.click_input()
+            time.sleep(0.3)
+            return
+    except Exception:
+        pass
+    # Compatibility fallback for older builds that expose task tabs as
+    # MenuItem.
+    matches = [c for c in window.descendants(control_type="MenuItem") if c.window_text().strip() == task_name]
     if not matches:
         raise RuntimeError(f"Вкладка задачи не найдена: {task_name}")
     matches[0].click_input()
@@ -268,6 +273,12 @@ def find_menu_item_candidates(*candidates):
 
 
 def account_list(window):
+    try:
+        table = window.child_window(control_type="List", found_index=0)
+        if table.exists(timeout=2):
+            return table
+    except Exception:
+        pass
     lists = window.descendants(control_type="List")
     if not lists:
         raise RuntimeError("Список аккаунтов VKAccountsManager не найден")
