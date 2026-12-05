@@ -1119,7 +1119,7 @@ async def owner_report(message: Message):
         f"1.0: {total_method_quantities['1.0']} шт.",
         f"2.0: {total_method_quantities['2.0']} шт.",
     ]
-    await message.answer("\n\n".join(text))
+    await message.answer("\n".join(text))
 
 async def main():
     logging.basicConfig(level=logging.INFO)
