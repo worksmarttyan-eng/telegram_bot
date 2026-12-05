@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, time as dt_time
@@ -116,6 +117,19 @@ def main_window():
 
 
 def select_task(window, task_name: str):
+    def normalize(value: str) -> str:
+        # VKAccountsManager may expose Cyrillic and Latin look-alike letters
+        # differently through UIA (for example М and M in "Марина M3 1").
+        # Normalize only the common look-alikes so the configured task remains
+        # unambiguous while still matching the visible tab.
+        value = (value or "").strip().casefold()
+        value = value.translate(str.maketrans({
+            "м": "m", "і": "i", "ї": "i", "ё": "е",
+        }))
+        return re.sub(r"\s+", " ", value)
+
+    target = normalize(task_name)
+
     # Direct lookup avoids traversing the whole account grid, which can take
     # 10–15 seconds on a large task.
     try:
@@ -126,13 +140,27 @@ def select_task(window, task_name: str):
             return
     except Exception:
         pass
+
     # Compatibility fallback for older builds that expose task tabs as
-    # MenuItem.
-    matches = [c for c in window.descendants(control_type="MenuItem") if c.window_text().strip() == task_name]
-    if not matches:
-        raise RuntimeError(f"Вкладка задачи не найдена: {task_name}")
-    matches[0].click_input()
-    time.sleep(1)
+    # MenuItem, Button, Hyperlink, or Custom. Compare normalized labels because
+    # UIA can change the alphabet used for look-alike characters.
+    candidate_types = ("MenuItem", "Button", "Hyperlink", "Custom")
+    for control_type in candidate_types:
+        try:
+            controls = window.descendants(control_type=control_type)
+        except Exception:
+            continue
+        for control in controls:
+            try:
+                if normalize(control.window_text()) != target:
+                    continue
+                control.click_input()
+                time.sleep(0.5)
+                return
+            except Exception:
+                continue
+
+    raise RuntimeError(f"Вкладка задачи не найдена: {task_name}")
 
 
 def import_file(window, path: Path, manual_file: bool = False):
