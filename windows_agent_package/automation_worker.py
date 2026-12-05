@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import pyautogui
 import pyperclip
 import requests
-from PIL import ImageGrab
+from PIL import ImageChops, ImageGrab
 from pywinauto import Desktop
 
 from red_rows_probe import detect_red_rows
@@ -279,9 +279,10 @@ def import_file(window, path: Path, manual_file: bool = False):
             dialog_candidates.extend((backend, item) for item in candidates)
         except Exception:
             continue
-    # Prefer the wrapper exposing the native filename Edit. This is the
-    # known-working route for this VKAccountsManager build.
-    for backend, candidate in reversed(dialog_candidates):
+    # Prefer the UIA wrapper first. This is the wrapper used by the known
+    # working 531fb55 sequence; the Win32 wrapper can expose the same dialog
+    # but fail to activate its Open button.
+    for backend, candidate in dialog_candidates:
         try:
             if candidate.descendants(control_type="Edit"):
                 dialog_backend, dialog = backend, candidate
@@ -327,6 +328,10 @@ def import_file(window, path: Path, manual_file: bool = False):
                     continue
         return False
 
+    table_rect = rows.rectangle()
+    table_before = ImageGrab.grab(
+        bbox=(table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
+    )
     before_count = row_count(rows)
     if manual_file:
         logging.info("Импорт: выберите %s вручную и нажмите «Открыть»", path.name)
@@ -342,7 +347,11 @@ def import_file(window, path: Path, manual_file: bool = False):
         else:
             raise RuntimeError("Диалог выбора файла не закрыт после ручного выбора")
     else:
-        target = str(path)
+        # The queue file is stored under automation_inbox\<order-id>, while
+        # the native dialog usually opens in the package folder. Always pass
+        # an absolute path; a relative path can be interpreted as a folder
+        # name by VKAccountsManager instead of as the file to open.
+        target = str(path.resolve())
         try:
             edits = dialog.descendants(control_type="Edit")
         except Exception:
@@ -352,9 +361,12 @@ def import_file(window, path: Path, manual_file: bool = False):
             # type_keys sequence was the reliable path in the working build;
             # it also avoids PowerShell clipboard/keyboard-layout problems.
             filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-            filename_edit.click_input()
-            filename_edit.type_keys("^a")
-            filename_edit.type_keys(target, with_spaces=True)
+            try:
+                filename_edit.set_edit_text(target)
+            except Exception:
+                filename_edit.click_input()
+                filename_edit.type_keys("^a")
+                filename_edit.type_keys(target, with_spaces=True)
         else:
             # Native dialogs in some builds expose no Edit control through
             # UIA. Alt+N focuses the filename field without touching the file
@@ -389,17 +401,30 @@ def import_file(window, path: Path, manual_file: bool = False):
             time.sleep(0.5)
         if remaining:
             raise RuntimeError(f"Файл не был открыт в VKAccountsManager: {path.name}")
-    deadline = time.time() + 8
+    deadline = time.time() + 12
     while time.time() < deadline:
         after_count = row_count(account_list(window))
         if after_count > before_count:
             logging.info("Импорт подтверждён: строк в таблице стало больше (%s -> %s)", before_count, after_count)
             return
+        # UIA often reports no rows for this third-party grid. Scroll to the
+        # end and use a screenshot comparison as a second, independent signal.
+        current_rows = account_list(window)
+        current_rows.click_input()
+        pyautogui.press("end")
+        time.sleep(0.2)
+        table_after = ImageGrab.grab(
+            bbox=(table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
+        )
+        diff = ImageChops.difference(table_before, table_after).convert("L")
+        changed = sum(1 for pixel in diff.resize((96, 64)).getdata() if pixel >= 18)
+        if changed >= 120:
+            logging.info("Импорт подтверждён по изменению таблицы (%s пикселей)", changed)
+            return
         time.sleep(0.5)
-    # Some VKAccountsManager builds import the file successfully while UIA
-    # continues to report the old row count. The following result-count check
-    # remains the final guard before anything is sent to the buyer.
-    logging.warning("Импорт завершён, но UIA не подтвердил строки таблицы")
+    raise ResultVerificationError(
+        "Файл принят диалогом, но новые аккаунты не появились в таблице VKAccountsManager"
+    )
 
 
 def find_menu_item(title: str):
