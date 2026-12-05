@@ -54,6 +54,26 @@ create index if not exists automation_orders_status_idx
 create index if not exists automation_orders_employee_idx
     on public.automation_orders (employee_id, created_at desc);
 
+create unique index if not exists automation_orders_request_uidx
+    on public.automation_orders (purchase_request_id)
+    where purchase_request_id is not null;
+
+create policy automation_orders_insert_approved_request
+on public.automation_orders
+for insert
+to anon, authenticated
+with check (
+    exists (
+        select 1
+        from public.purchase_requests pr
+        where pr.id = purchase_request_id
+          and pr.status = 'approved'
+          and pr.employee_id = automation_orders.employee_id
+          and pr.quantity = automation_orders.quantity
+          and pr.position->>'ad_method' = automation_orders.ad_method
+    )
+);
+
 create table if not exists public.automation_events (
     id bigserial primary key,
     order_id uuid references public.automation_orders(id) on delete cascade,
