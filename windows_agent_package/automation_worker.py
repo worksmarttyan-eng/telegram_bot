@@ -121,7 +121,16 @@ def select_task(window, task_name: str):
 
 def import_file(window, path: Path):
     rows = account_list(window)
-    before_count = len(rows.descendants(control_type="ListItem"))
+    def row_count(control):
+        # Different VKAccountsManager builds expose table rows as ListItem,
+        # DataItem, or TreeItem.  Use the largest representation rather than
+        # summing them, because some builds expose the same row twice.
+        return max(
+            len(control.descendants(control_type=control_type))
+            for control_type in ("ListItem", "DataItem", "TreeItem")
+        )
+
+    before_count = row_count(rows)
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
@@ -140,14 +149,23 @@ def import_file(window, path: Path):
     dialog.set_focus()
     edits = dialog.descendants(control_type="Edit")
     if edits:
-        edits[-1].click_input()
-        pyperclip.copy(str(path))
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.hotkey("ctrl", "v")
+        # Native Windows dialogs expose both Search and File name edits.  The
+        # last edit is the filename field in this dialog.  Use UIA's setter
+        # instead of clipboard paste: paste can be swallowed by this app's
+        # custom file dialog and leaves the field empty.
+        filename_edit = edits[-1]
+        filename_edit.click_input()
+        try:
+            filename_edit.set_edit_text(str(path))
+        except Exception:
+            pyperclip.copy(str(path))
+            pyautogui.hotkey("ctrl", "a")
+            pyautogui.hotkey("ctrl", "v")
     else:
         # Fallback for the native dialog when UIA exposes no Edit control.
         pyautogui.hotkey("alt", "n")
         pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "a")
         pyautogui.hotkey("ctrl", "v")
     open_button = None
     for button in dialog.descendants(control_type="Button"):
@@ -158,10 +176,18 @@ def import_file(window, path: Path):
         open_button.click_input()
     else:
         pyautogui.press("enter")
+    # Do not start counting until the file dialog has actually closed.
+    # Otherwise the worker can inspect the old table while the importer is
+    # still waiting for the native dialog action.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if not dialog.exists():
+            break
+        time.sleep(0.25)
     time.sleep(1)
     deadline = time.time() + 8
     while time.time() < deadline:
-        after_count = len(rows.descendants(control_type="ListItem"))
+        after_count = row_count(account_list(window))
         if after_count > before_count:
             return
         time.sleep(0.5)
