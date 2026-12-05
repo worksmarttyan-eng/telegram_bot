@@ -147,8 +147,18 @@ def import_file(window, path: Path):
     pyautogui.press("enter")
     time.sleep(0.8)
     logging.info("Импорт: меню выбора файла открыто (%.1f с)", time.monotonic() - started)
-    dialogs = [w for w in Desktop(backend="uia").windows() if w.window_text() and "VKAccountsManager" not in w.window_text()]
-    dialog = dialogs[-1] if dialogs else None
+    dialog = None
+    for backend in ("win32", "uia"):
+        try:
+            candidates = Desktop(backend=backend).windows(title_re=r".*(Выберите файл|Choose File).*")
+            if candidates:
+                dialog = candidates[-1]
+                break
+        except Exception:
+            continue
+    if dialog is None:
+        dialogs = [w for w in Desktop(backend="uia").windows() if w.window_text() and "VKAccountsManager" not in w.window_text()]
+        dialog = dialogs[-1] if dialogs else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
@@ -164,16 +174,11 @@ def import_file(window, path: Path):
         logging.info("Импорт: файл найден в списке диалога")
         file_items[-1].click_input()
     else:
-        logging.info("Импорт: UIA не видит файл, выбираю видимую строку мышью")
-        # In this VKAccountsManager dialog the file list is visible but is not
-        # exposed as UIA items. The second row is the source TXT file (the
-        # first row is windows_agent_package). Use proportions of the dialog
-        # rectangle so this also works when the remote window is moved/resized.
-        rect = dialog.rectangle()
-        file_x = rect.left + int(rect.width() * 0.30)
-        file_y = rect.top + int(rect.height() * 0.31)
-        pyautogui.doubleClick(file_x, file_y, interval=0.12)
-        selected_by_mouse = True
+        logging.info("Импорт: файл не найден в списке, ввожу полный путь")
+        pyautogui.hotkey("alt", "n")
+        pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.hotkey("ctrl", "v")
     # Always click the native Open button. Enter is unreliable here because
     # the filename field can keep keyboard focus without submitting the
     # dialog.
