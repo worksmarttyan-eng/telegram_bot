@@ -112,7 +112,14 @@ def main_window():
 
 
 def select_task(window, task_name: str):
-    matches = [c for c in window.descendants(control_type="MenuItem") if c.window_text().strip() == task_name]
+    # Searching every MenuItem traverses the whole account grid and can take
+    # 10–15 seconds on a large task. Task tabs are exposed as TabItem in the
+    # UIA tree, so search that small collection first.
+    matches = [c for c in window.descendants(control_type="TabItem") if c.window_text().strip() == task_name]
+    if not matches:
+        # Compatibility fallback for older builds that expose task tabs as
+        # MenuItem.
+        matches = [c for c in window.descendants(control_type="MenuItem") if c.window_text().strip() == task_name]
     if not matches:
         raise RuntimeError(f"Вкладка задачи не найдена: {task_name}")
     matches[0].click_input()
