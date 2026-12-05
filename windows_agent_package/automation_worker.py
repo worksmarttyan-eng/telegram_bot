@@ -205,7 +205,7 @@ def import_file(window, path: Path, manual_file: bool = False):
         if after_count > before_count:
             return
         time.sleep(0.5)
-    logging.warning("Импорт завершён, но UIA не подтвердил строки таблицы")
+    logging.info("Импорт передан VKAccountsManager; UIA не подтвердил строки таблицы")
 
 
 def find_menu_item(title: str):
