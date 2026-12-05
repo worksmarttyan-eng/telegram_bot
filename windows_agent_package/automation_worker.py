@@ -257,8 +257,19 @@ def import_file(window, path: Path, manual_file: bool = False):
             pass
         return max(counts, default=0)
 
-    rows.click_input()
-    rows.right_click_input()
+    table_rect = rows.rectangle()
+    table_before = ImageGrab.grab(
+        bbox=(table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
+    )
+    before_count = row_count(rows)
+
+    # Clear any selection left by the previous order. Right-clicking the
+    # center of the list can hit an old selected row and later copy it.
+    blank_x = max(table_rect.left + 8, table_rect.right - 12)
+    blank_y = max(table_rect.top + 8, table_rect.bottom - 12)
+    pyautogui.click(blank_x, blank_y)
+    time.sleep(0.2)
+    pyautogui.rightClick(blank_x, blank_y)
     time.sleep(0.5)
     # Stable VKAccountsManager path: Add accounts -> VKTalker file.
     # Do not click a visible row in the native dialog: depending on the
@@ -345,18 +356,13 @@ def import_file(window, path: Path, manual_file: bool = False):
                     continue
         return False
 
-    table_rect = rows.rectangle()
-    table_before = ImageGrab.grab(
-        bbox=(table_rect.left, table_rect.top, table_rect.right, table_rect.bottom)
-    )
-    before_count = row_count(rows)
     if manual_file:
         logging.info("Импорт: выберите %s вручную и нажмите «Открыть»", path.name)
         manual_deadline = time.time() + 300
         while time.time() < manual_deadline:
             open_dialogs = [
                 item for item in Desktop(backend="uia").windows()
-                if item.window_text() == dialog.window_text()
+                if item.window_text() == dialog.window_text() and is_app_dialog(item)
             ]
             if not open_dialogs:
                 break
@@ -381,17 +387,27 @@ def import_file(window, path: Path, manual_file: bool = False):
             try:
                 filename_edit.set_edit_text(target)
             except Exception:
-                filename_edit.click_input()
-                filename_edit.type_keys("^a")
+                pass
+            # Some UIA providers report success from set_edit_text without
+            # changing the native field. Always follow it with the known
+            # working keyboard route so the field is visibly populated.
+            filename_edit.click_input()
+            pyautogui.hotkey("ctrl", "a")
+            try:
                 filename_edit.type_keys(target, with_spaces=True)
+            except Exception:
+                pyautogui.write(target, interval=0.01)
         else:
             # Native dialogs in some builds expose no Edit control through
             # UIA. Alt+N focuses the filename field without touching the file
             # list, then the full path is pasted and submitted.
             pyautogui.hotkey("alt", "n")
-            pyperclip.copy(target)
             pyautogui.hotkey("ctrl", "a")
-            pyautogui.hotkey("ctrl", "v")
+            try:
+                pyautogui.write(target, interval=0.01)
+            except Exception:
+                pyperclip.copy(target)
+                pyautogui.hotkey("ctrl", "v")
         time.sleep(0.3)
         logging.info("Импорт: путь файла введён: %s", path.name)
         if not click_open_button():
@@ -410,6 +426,7 @@ def import_file(window, path: Path, manual_file: bool = False):
                     )
                 except Exception:
                     continue
+            remaining = [item for item in remaining if is_app_dialog(item)]
             if not remaining:
                 break
             if not click_open_button():
@@ -604,9 +621,19 @@ def select_last_rows(window, count: int):
         pyautogui.keyUp("shift")
 
 
+def select_imported_rows(window, count: int):
+    """Keep VK Manager's blue selection of newly imported rows when present."""
+    if blue_selected_row_point(window) is not None:
+        logging.info("Использую синее выделение импортированных аккаунтов")
+        return
+    # Fallback only after import_file has confirmed that rows were added.
+    # This selects the appended rows and never runs before that confirmation.
+    select_last_rows(window, count)
+
+
 def run_task_and_copy_result(window, selected_count: int, max_wait_seconds: int = 900) -> str:
     rows = account_list(window)
-    select_last_rows(window, selected_count)
+    select_imported_rows(window, selected_count)
     context_action(window, rows, "Запустить задание с данного аккаунта")
     deadline = time.time() + max_wait_seconds
     while time.time() < deadline:
@@ -620,13 +647,13 @@ def run_task_and_copy_result(window, selected_count: int, max_wait_seconds: int 
             break
     else:
         raise RuntimeError("VKAccountsManager не сообщил о завершении задания")
-    select_last_rows(window, selected_count)
+    select_imported_rows(window, selected_count)
     return copy_result(window)
 
 
 def copy_imported_accounts(window, selected_count: int) -> str:
     """Copy only the accounts appended by the current order."""
-    select_last_rows(window, selected_count)
+    select_imported_rows(window, selected_count)
     result = copy_result(window)
     result_count = sum(1 for line in result.splitlines() if line.strip())
     if result_count < selected_count:
