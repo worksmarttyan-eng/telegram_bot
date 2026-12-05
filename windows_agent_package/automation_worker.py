@@ -109,12 +109,40 @@ def select_task(window, task_name: str):
 
 
 def import_file(window, path: Path):
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.strip():
-        raise RuntimeError(f"Файл пустой: {path.name}")
-    pyperclip.copy(text)
     rows = account_list(window)
-    context_action(window, rows, "Вставить аккаунты с буфера обмена")
+    rows.click_input()
+    rows.right_click_input()
+    time.sleep(0.5)
+    add_item = None
+    for popup in Desktop(backend="uia").windows(class_name="#32768"):
+        for item in popup.descendants(control_type="MenuItem"):
+            if item.window_text().strip() == "Добавить аккаунты":
+                add_item = item
+                break
+    if add_item is None:
+        raise RuntimeError("Пункт «Добавить аккаунты» не найден")
+    add_item.click_input()
+    time.sleep(0.5)
+    file_item = None
+    for popup in Desktop(backend="uia").windows(class_name="#32768"):
+        for item in popup.descendants(control_type="MenuItem"):
+            label = item.window_text().strip().lower()
+            if "файл" in label or "file" in label:
+                file_item = item
+                break
+    if file_item is None:
+        raise RuntimeError("В подменю «Добавить аккаунты» не найден выбор файла")
+    file_item.click_input()
+    time.sleep(0.8)
+    dialogs = [w for w in Desktop(backend="uia").windows() if w.window_text() and "VKAccountsManager" not in w.window_text()]
+    dialog = dialogs[-1] if dialogs else None
+    if dialog is None:
+        raise RuntimeError("Диалог выбора файла не найден")
+    edits = dialog.descendants(control_type="Edit")
+    if not edits:
+        raise RuntimeError("Поле имени файла не найдено")
+    edits[-1].set_edit_text(str(path))
+    pyautogui.press("enter")
     time.sleep(1)
 
 
