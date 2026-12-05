@@ -7,6 +7,7 @@ task execution remains available with --run-task.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import os
@@ -484,16 +485,23 @@ def copy_result(window) -> str:
 def download_sources(order: dict, inbox: Path, shop_api_key: str):
     target = inbox / str(order["id"])
     target.mkdir(parents=True, exist_ok=True)
-    if not shop_api_key:
-        raise RuntimeError("SHOP_API_KEY не задан: невозможно скачать исходный файл заказа")
-    headers = {"Authorization": f"Bearer {shop_api_key}"}
     paths = []
     for item in order.get("source_files") or []:
         filename = Path(item.get("filename", "source.txt")).name
-        response = requests.get(item["url"], headers=headers, timeout=120)
-        response.raise_for_status()
         path = target / filename
-        path.write_bytes(response.content)
+        content = item.get("content_base64")
+        if content:
+            try:
+                path.write_bytes(base64.b64decode(content, validate=True))
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError(f"Некорректное содержимое исходного файла {filename}") from exc
+        else:
+            if not shop_api_key:
+                raise RuntimeError("SHOP_API_KEY не задан: невозможно скачать исходный файл заказа")
+            headers = {"Authorization": f"Bearer {shop_api_key}"}
+            response = requests.get(item["url"], headers=headers, timeout=120)
+            response.raise_for_status()
+            path.write_bytes(response.content)
         paths.append(path)
     if not paths:
         raise RuntimeError("У заказа нет исходных файлов")

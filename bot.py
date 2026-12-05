@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import os
 import uuid
@@ -366,12 +367,25 @@ async def execute_approved_purchase(bot: Bot, request: dict):
             if result.get("status") != "completed":
                 release_purchase_limit(reservation_id); await bot.send_message(employee_id, "Оплата прошла, но товар пока не готов. Обратитесь к владельцу."); return
             complete_purchase(reservation_id, employee_id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
-            source_files = [
-                {"filename": file_info["filename"], "url": "http://46.224.165.101" + file_info["url"]}
-                for file_info in order.get("files", [])
-            ]
+            delivered_files = []
+            for file_info in order.get("files", []):
+                file_url = "http://46.224.165.101" + file_info["url"]
+                async with session.get(file_url) as response:
+                    response.raise_for_status()
+                    delivered_files.append((file_info["filename"], await response.read()))
             automation_order = None
             if position.get("ad_method"):
+                # The bot already downloaded the current source files with the
+                # shop credential. Store their bytes in the queue so the
+                # Windows worker does not need a second shop authentication
+                # step and never falls back to an old local file.
+                source_files = [
+                    {
+                        "filename": filename,
+                        "content_base64": base64.b64encode(file_bytes).decode("ascii"),
+                    }
+                    for filename, file_bytes in delivered_files
+                ]
                 try:
                     automation_order = enqueue_automation_order(
                         str(request["id"]), employee_id, position["ad_method"], quantity, source_files
@@ -382,12 +396,6 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                         OWNER_ID,
                         f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена. Причина: {exc}",
                     )
-            delivered_files = []
-            for file_info in order.get("files", []):
-                file_url = "http://46.224.165.101" + file_info["url"]
-                async with session.get(file_url) as response:
-                    response.raise_for_status()
-                    delivered_files.append((file_info["filename"], await response.read()))
             if delivered_files:
                 for filename, file_bytes in delivered_files:
                     await bot.send_document(employee_id, BufferedInputFile(file_bytes, filename=filename))

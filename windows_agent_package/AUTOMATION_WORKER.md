@@ -15,7 +15,7 @@ $env:SUPABASE_URL = "https://<project>.supabase.co"
 $env:SUPABASE_SERVICE_KEY = "<service-role-key>"
 $env:TELEGRAM_BOT_TOKEN = "<bot-token>"
 $env:OWNER_ID = "<owner-telegram-id>"
-$env:SHOP_API_KEY = "<same-shop-api-key-as-Railway>"
+$env:SHOP_API_KEY = "<optional; only needed for old URL-only queue records>"
 ```
 
 После успешной выдачи результата агент отправляет файл сотруднику и отдельное

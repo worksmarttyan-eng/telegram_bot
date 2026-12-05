@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $worker -PathType Leaf)) {
     throw "automation_worker.py was not found: $worker"
 }
 
-$required = @("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "TELEGRAM_BOT_TOKEN", "SHOP_API_KEY")
+$required = @("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "TELEGRAM_BOT_TOKEN")
 foreach ($name in $required) {
     if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
         throw "Required environment variable is missing: $name"
