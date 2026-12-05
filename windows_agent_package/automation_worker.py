@@ -128,12 +128,16 @@ def import_file(window, path: Path):
     dialog.set_focus()
     edits = dialog.descendants(control_type="Edit")
     if edits:
-        edits[-1].set_edit_text(str(path))
+        edits[-1].click_input()
+        pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.hotkey("ctrl", "v")
         pyautogui.press("enter")
     else:
         # Fallback for the native dialog when UIA exposes no Edit control.
         pyautogui.hotkey("alt", "n")
-        pyautogui.write(str(path), interval=0.01)
+        pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "v")
         pyautogui.press("enter")
     time.sleep(1)
 
