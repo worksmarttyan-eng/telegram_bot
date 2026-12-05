@@ -125,10 +125,21 @@ def import_file(window, path: Path):
         # Different VKAccountsManager builds expose table rows as ListItem,
         # DataItem, or TreeItem.  Use the largest representation rather than
         # summing them, because some builds expose the same row twice.
-        return max(
+        counts = [
             len(control.descendants(control_type=control_type))
             for control_type in ("ListItem", "DataItem", "TreeItem")
-        )
+        ]
+        try:
+            counts.append(len(control.children()))
+        except Exception:
+            pass
+        try:
+            counts.append(
+                sum(1 for item in control.descendants() if item.window_text().strip())
+            )
+        except Exception:
+            pass
+        return max(counts, default=0)
 
     before_count = row_count(rows)
     rows.click_input()
