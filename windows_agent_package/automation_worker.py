@@ -297,9 +297,21 @@ def run_task_and_copy_result(window, max_wait_seconds: int = 900) -> str:
 
 def copy_result(window) -> str:
     rows = account_list(window)
-    rows.click_input()
-    pyautogui.hotkey("ctrl", "a")
-    context_action(window, rows, "Скопировать аккаунты в буфер обмена")
+    # Preserve the selection made by VKAccountsManager.  Ctrl+A here would
+    # replace it with every account in the table.  Right-click a selected row
+    # directly; Windows keeps the multi-selection for the context action.
+    selected = []
+    try:
+        selected = [item for item in rows.descendants() if item.is_selected()]
+    except Exception:
+        pass
+    target = selected[0] if selected else rows
+    target.right_click_input()
+    time.sleep(0.5)
+    pyautogui.press("home")
+    pyautogui.press("down", presses=4, interval=0.1)
+    pyautogui.press("enter")
+    time.sleep(0.8)
     result = pyperclip.paste()
     if not result.strip():
         raise RuntimeError("VKAccountsManager скопировал пустой результат")
