@@ -175,20 +175,32 @@ def import_file(window, path: Path):
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
-    edits = dialog.descendants(control_type="Edit")
-    if edits:
-        # The last Edit is the native "Имя файла" field; the other one is
-        # the search box. This exact route worked with this application.
-        edits[-1].click_input()
-        pyperclip.copy(str(path))
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.hotkey("ctrl", "v")
-        pyautogui.press("enter")
-    else:
-        pyautogui.hotkey("alt", "n")
-        pyperclip.copy(str(path))
-        pyautogui.hotkey("ctrl", "v")
-        pyautogui.press("enter")
+    edits = dialog.descendants(class_name="Edit")
+    if not edits:
+        edits = dialog.descendants(control_type="Edit")
+    if not edits:
+        raise RuntimeError("Поле имени файла в диалоге не найдено")
+
+    # The bottom-most Edit is the native File name field; the other Edit is
+    # normally the Search box. Use the Windows control API directly so the
+    # remote keyboard layout and clipboard cannot corrupt the path.
+    filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+    filename_edit.set_edit_text(str(path))
+    try:
+        actual = filename_edit.window_text().strip()
+    except Exception:
+        actual = ""
+    if actual and actual != str(path):
+        raise RuntimeError(f"Поле имени файла заполнено неверно: {actual}")
+
+    open_button = None
+    for button in dialog.descendants():
+        if button.window_text().strip().lower() in {"открыть", "open"}:
+            open_button = button
+            break
+    if open_button is None:
+        raise RuntimeError("Кнопка «Открыть» в диалоге не найдена")
+    open_button.click_input()
     time.sleep(1)
     logging.info("Импорт: файл передан VKAccountsManager (%.1f с)", time.monotonic() - started)
 
