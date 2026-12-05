@@ -287,14 +287,60 @@ def import_file(window, path: Path, manual_file: bool = False):
     except Exception:
         app_pid = None
 
-    def is_app_dialog(candidate) -> bool:
-        """Reject file dialogs belonging to Telegram/Explorer/other apps."""
-        if not app_pid:
-            return True
+    expected_dialog_name = path.name.casefold()
+
+    def candidate_process_id(candidate):
         try:
-            return candidate.element_info.process_id == app_pid
+            return candidate.element_info.process_id
         except Exception:
-            return False
+            return None
+
+    def is_app_dialog(candidate) -> bool:
+        """Accept VK's dialog even when Windows hosts it under another PID."""
+        title = ""
+        try:
+            title = candidate.window_text().casefold()
+        except Exception:
+            pass
+        # Common dialogs can be hosted by Explorer or a shell process rather
+        # than by VKAccountsManager. The expected source filename is a safer
+        # identity signal than requiring the application PID.
+        if expected_dialog_name and expected_dialog_name in title:
+            return True
+        if app_pid and candidate_process_id(candidate) == app_pid:
+            return True
+        return False
+
+    def all_file_dialogs():
+        found = []
+        for backend in ("uia", "win32"):
+            try:
+                found.extend(
+                    (backend, item)
+                    for item in Desktop(backend=backend).windows(
+                        title_re=r".*(Выберите файл|Choose File|Select File).*"
+                    )
+                )
+            except Exception:
+                continue
+        return found
+
+    def dialog_score(entry):
+        _backend, candidate = entry
+        score = 0
+        if is_app_dialog(candidate):
+            score += 10
+        try:
+            if candidate.is_active():
+                score += 5
+        except Exception:
+            pass
+        try:
+            if candidate.descendants(control_type="Edit"):
+                score += 3
+        except Exception:
+            pass
+        return score
 
     dialog = None
     dialog_backend = None
@@ -302,21 +348,17 @@ def import_file(window, path: Path, manual_file: bool = False):
     # The submenu can take a moment to create the native dialog. Poll briefly
     # instead of declaring failure while VK Manager is still opening it.
     for _ in range(12):
-        dialog_candidates = []
-        for backend in ("uia", "win32"):
-            try:
-                candidates = Desktop(backend=backend).windows(
-                    title_re=r".*(Выберите файл|Choose File|Select File).*"
-                )
-                dialog_candidates.extend(
-                    (backend, item) for item in candidates if is_app_dialog(item)
-                )
-            except Exception:
-                continue
+        all_candidates = all_file_dialogs()
+        preferred_candidates = [
+            entry for entry in all_candidates if is_app_dialog(entry[1])
+        ]
+        dialog_candidates = preferred_candidates or all_candidates
         # Prefer the UIA wrapper first. This is the wrapper used by the known
         # working 531fb55 sequence; the Win32 wrapper can expose the same
         # dialog but fail to activate its Open button.
-        for backend, candidate in dialog_candidates:
+        for backend, candidate in sorted(
+            dialog_candidates, key=dialog_score, reverse=True
+        ):
             try:
                 if candidate.descendants(control_type="Edit"):
                     dialog_backend, dialog = backend, candidate
@@ -335,17 +377,11 @@ def import_file(window, path: Path, manual_file: bool = False):
     def click_open_button() -> bool:
         """Click the native dialog's Open button through either backend."""
         live_candidates = []
-        for backend in ("uia", "win32"):
-            try:
-                live_candidates.extend(
-                    (backend, item)
-                    for item in Desktop(backend=backend).windows(
-                        title_re=r".*(Выберите файл|Choose File|Select File).*"
-                    )
-                    if is_app_dialog(item)
-                )
-            except Exception:
-                continue
+        all_candidates = all_file_dialogs()
+        preferred_candidates = [
+            entry for entry in all_candidates if is_app_dialog(entry[1])
+        ]
+        live_candidates = preferred_candidates or all_candidates
         candidates = live_candidates or dialog_candidates
         seen = set()
         for _backend, candidate in [*candidates, (dialog_backend, dialog)]:
