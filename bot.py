@@ -956,18 +956,34 @@ async def automation_owner_accounts(message: Message):
     if message.from_user.id != OWNER_ID:
         return
     try:
+        parts = (message.text or "").split()
+        target_employee_id = None
+        if len(parts) > 1:
+            try:
+                target_employee_id = int(parts[1])
+            except ValueError:
+                await message.answer("Формат: /automation_owner_accounts или /automation_owner_accounts TELEGRAM_ID")
+                return
         orders = owner_source_orders(include_completed=True)
+        if target_employee_id is not None:
+            orders = [
+                order for order in orders
+                if int(order.get("employee_id") or 0) == target_employee_id
+            ]
         if not orders:
-            await message.answer("Сохранённых исходных файлов для объединения не найдено.")
+            target_text = f" для Telegram ID {target_employee_id}" if target_employee_id else ""
+            await message.answer(f"Сохранённых исходных файлов для объединения{target_text} не найдено.")
             return
         sent_users, sent_accounts, failures = await send_owner_combined_source_files(message.bot, orders)
+        target_text = f" для Telegram ID {target_employee_id}" if target_employee_id else ""
         text = (
-            "Объединённая выдача владельцу завершена.\n"
+            f"Объединённая выдача владельцу{target_text} завершена.\n"
             f"Пользователей: {sent_users}\n"
             f"Аккаунтов по заказам: {sent_accounts}."
         )
         if failures:
             text += f" Не включено/не отправлено: {len(failures)} записей."
+            text += "\n" + "\n".join(f"• {failure}" for failure in failures[:5])
         await message.answer(text)
     except Exception as exc:
         logging.exception("Не удалось выполнить объединённую выдачу владельцу")
@@ -1017,7 +1033,16 @@ async def automation_schedule(message: Message):
 
 @router.message(F.text == "Мои расходы")
 async def my_expenses(message: Message):
-    rows = cloud_db.table("purchases").select("title,amount,quantity,created_at").eq("employee_id", message.from_user.id).order("created_at", desc=True).limit(20).execute().data
+    rows = (
+        cloud_db.table("purchases")
+        .select("title,amount,quantity,created_at")
+        .eq("employee_id", message.from_user.id)
+        .eq("status", "completed")
+        .order("created_at", desc=True)
+        .limit(20)
+        .execute()
+        .data
+    )
     if not rows:
         await message.answer("Покупок пока нет.")
         return
@@ -1031,23 +1056,34 @@ async def owner_report(message: Message):
     if message.from_user.id != OWNER_ID:
         return
     employees = cloud_db.table("employees").select("telegram_id,full_name,username").execute().data
-    purchases = cloud_db.table("purchases").select("employee_id,amount").execute().data
+    purchases = cloud_db.table("purchases").select("employee_id,amount,quantity").eq("status", "completed").execute().data
     totals = {}
     counts = {}
+    quantities = {}
     for purchase in purchases:
         employee_id = purchase["employee_id"]
         totals[employee_id] = totals.get(employee_id, 0) + float(purchase["amount"])
         counts[employee_id] = counts.get(employee_id, 0) + 1
-    rows = [(e["full_name"], e.get("username"), totals.get(e["telegram_id"], 0), counts.get(e["telegram_id"], 0)) for e in employees]
+        quantities[employee_id] = quantities.get(employee_id, 0) + int(purchase.get("quantity") or 1)
+    rows = [
+        (
+            e["full_name"],
+            e.get("username"),
+            totals.get(e["telegram_id"], 0),
+            counts.get(e["telegram_id"], 0),
+            quantities.get(e["telegram_id"], 0),
+        )
+        for e in employees
+    ]
     rows.sort(key=lambda row: row[2], reverse=True)
     if not rows:
         await message.answer("Сотрудников пока нет.")
         return
     total = sum(row[2] for row in rows)
     text = [f"Отчет по сотрудникам\nОбщий расход: {total:.2f}\n"]
-    for name, username, amount, count in rows:
+    for name, username, amount, count, quantity in rows:
         label = f"@{username}" if username else name
-        text.append(f"• {label}: {amount:.2f} — покупок: {count}")
+        text.append(f"• {label}: {amount:.2f} — покупок: {count}, количество: {quantity} шт.")
     await message.answer("\n".join(text))
 
 async def main():
