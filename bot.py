@@ -2,8 +2,6 @@ import asyncio
 import logging
 import os
 import uuid
-import io
-import zipfile
 import json
 from typing import Optional
 from datetime import datetime, timezone
@@ -231,7 +229,13 @@ async def purchase_position_button(callback: CallbackQuery, state: FSMContext):
         return
     await state.update_data(position=position)
     await state.set_state(PurchaseForm.quantity)
-    await callback.message.edit_text(f"Вы выбрали: {position['title']}\nЦена: {position['price']} USDT\n\nВведите количество от 1 до {min(1000, position['available'])}:")
+    await callback.message.edit_text(
+        f"Вы выбрали: {position['title']}\nЦена: {position['price']} USDT\n\nВыберите метод рекламы:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="1.0", callback_data="shop_ad_method:1.0"),
+            InlineKeyboardButton(text="2.0", callback_data="shop_ad_method:2.0"),
+        ]]),
+    )
     await callback.answer()
 
 @router.message(PurchaseForm.position)
@@ -259,6 +263,20 @@ async def purchase_quantity(message: Message, state: FSMContext):
     else:
         await finish_purchase(message, state, "")
 
+@router.callback_query(F.data.startswith("shop_ad_method:"))
+async def purchase_ad_method_button(callback: CallbackQuery, state: FSMContext):
+    ad_method = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    position = data.get("position")
+    if not position or ad_method not in {"1.0", "2.0"}:
+        await callback.answer("Метод рекламы недоступен.", show_alert=True)
+        return
+    await state.update_data(ad_method=ad_method)
+    await callback.answer()
+    await callback.message.edit_text(
+        f"Метод рекламы {ad_method} выбран.\n\nВведите количество от 1 до {min(1000, position['available'])}:"
+    )
+
 @router.callback_query(F.data.startswith("shop_fmt:"))
 async def purchase_format_button(callback: CallbackQuery, state: FSMContext):
     fmt = callback.data.split(":", 1)[1]
@@ -277,12 +295,17 @@ async def purchase_format(message: Message, state: FSMContext):
 async def finish_purchase(message: Message, state: FSMContext, fmt: str):
     data = await state.get_data()
     position, quantity = data["position"], data["quantity"]
+    ad_method = data.get("ad_method")
+    request_position = dict(position)
+    if ad_method:
+        request_position["ad_method"] = ad_method
     buyer = f"@{message.from_user.username}" if message.from_user.username else message.from_user.full_name
     try:
-        request_id = create_purchase_request(message.from_user.id, message.from_user.full_name, buyer, position, quantity, fmt)
+        request_id = create_purchase_request(message.from_user.id, message.from_user.full_name, buyer, request_position, quantity, fmt)
         if OWNER_ID:
             owner_text = (f"Заявка на оплату\nСотрудник: {message.from_user.full_name}"
                           f"\nТовар: {position['title']}\nКоличество: {quantity} шт."
+                          f"\nМетод рекламы: {ad_method or 'не указан'}"
                           f"\nСумма: {float(position['price']) * quantity:.2f} USDT")
             buttons = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="✅ Подтвердить оплату", callback_data=f"purchase_approve:{request_id}"),
@@ -310,6 +333,8 @@ async def execute_approved_purchase(bot: Bot, request: dict):
             await bot.send_message(employee_id, reservation.get("message", "Превышен недельный лимит покупок.")); return
         reservation_id = reservation["reservation_id"]
         body = {"position_id": position["position_id"], "quantity": quantity, "buyer": request["buyer"], "request_id": str(request["id"])}
+        if position.get("ad_method"):
+            body["ad_method"] = position["ad_method"]
         if fmt: body["format"] = fmt
         headers = {"Authorization": f"Bearer {SHOP_API_KEY}"}
         await bot.send_message(employee_id, f"Оплата подтверждена владельцем. Оформляю покупку... Остаток лимита: {reservation.get('remaining', 0)} шт.")
@@ -326,15 +351,16 @@ async def execute_approved_purchase(bot: Bot, request: dict):
             if result.get("status") != "completed":
                 release_purchase_limit(reservation_id); await bot.send_message(employee_id, "Оплата прошла, но товар пока не готов. Обратитесь к владельцу."); return
             complete_purchase(reservation_id, employee_id, order.get("title", position["title"]), order.get("total", position["price"] * quantity), f"order_id={order['order_id']}")
-            archive = io.BytesIO()
-            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-                for file_info in order.get("files", []):
-                    async with session.get("http://46.224.165.101" + file_info["url"]) as response: bundle.writestr(f"order_{order['order_id']}/{file_info['filename']}", await response.read())
-            if order.get("files"):
-                archive.seek(0); archive_bytes = archive.read(); archive_name = f"order_{order['order_id']}.zip"
-                await bot.send_document(employee_id, BufferedInputFile(archive_bytes, filename=archive_name))
+            delivered_files = []
+            for file_info in order.get("files", []):
+                async with session.get("http://46.224.165.101" + file_info["url"]) as response:
+                    delivered_files.append((file_info["filename"], await response.read()))
+            if delivered_files:
+                for filename, file_bytes in delivered_files:
+                    await bot.send_document(employee_id, BufferedInputFile(file_bytes, filename=filename))
                 await bot.send_message(OWNER_ID, f"Покупка подтверждена и выполнена\nСотрудник: {request['employee_name']}\nТовар: {order.get('title', position['title'])}\nКоличество: {quantity} шт.\nЗаказ: №{order['order_id']}")
-                await bot.send_document(OWNER_ID, BufferedInputFile(archive_bytes, filename=archive_name))
+                for filename, file_bytes in delivered_files:
+                    await bot.send_document(OWNER_ID, BufferedInputFile(file_bytes, filename=filename))
             await bot.send_message(employee_id, f"Покупка успешно завершена. Заказ №{order['order_id']}")
     except Exception:
         try: release_purchase_limit(reservation_id)
