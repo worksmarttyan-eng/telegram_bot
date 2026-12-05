@@ -267,16 +267,29 @@ def import_file(window, path: Path, manual_file: bool = False):
     pyautogui.press("enter")
     time.sleep(0.8)
     dialog = None
+    dialog_backend = None
+    dialog_candidates = []
     for backend in ("uia", "win32"):
         try:
             candidates = Desktop(backend=backend).windows(
                 title_re=r".*(Выберите файл|Choose File|Select File).*"
             )
-            if candidates:
-                dialog = candidates[-1]
-                break
+            dialog_candidates.extend((backend, item) for item in candidates)
         except Exception:
             continue
+    if dialog_candidates:
+        # Prefer the backend that exposes the native filename Edit control.
+        # Some VKAccountsManager builds expose the same dialog through UIA
+        # without exposing its child controls.
+        for backend, candidate in reversed(dialog_candidates):
+            try:
+                if candidate.descendants(control_type="Edit"):
+                    dialog_backend, dialog = backend, candidate
+                    break
+            except Exception:
+                continue
+        if dialog is None:
+            dialog_backend, dialog = dialog_candidates[-1]
     if dialog is None:
         # A few VKAccountsManager builds expose the native dialog without a
         # localized title to UIA. Keep this fallback narrow: never select an
@@ -332,47 +345,39 @@ def import_file(window, path: Path, manual_file: bool = False):
         if file_items:
             file_items[-1].click_input()
             time.sleep(0.2)
+            pyautogui.press("enter")
         else:
-            # Fallback for a dialog opened in another folder. set_edit_text is
-            # used first because it bypasses the active keyboard layout. Only
-            # if the native control rejects it do we use the clipboard route.
-            edits = dialog.descendants(control_type="Edit")
-            if not edits:
-                raise RuntimeError("Поле имени файла в диалоге не найдено")
-            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-            accepted = False
+            # Fallback for a dialog opened in another folder.
             try:
-                filename_edit.set_edit_text(target)
-                time.sleep(0.3)
-                value = " ".join(filename_edit.texts()).strip()
-                accepted = path.name.casefold() in value.casefold() or target.casefold() in value.casefold()
+                edits = dialog.descendants(control_type="Edit")
             except Exception:
-                pass
-            if not accepted:
-                filename_edit.click_input()
+                edits = []
+            if edits:
+                # The bottom-most Edit is the native filename field; the
+                # other Edit is usually the search box. type_keys is the
+                # known-working route for this VKAccountsManager build.
+                filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+                try:
+                    filename_edit.click_input()
+                    filename_edit.type_keys("^a")
+                    filename_edit.type_keys(target, with_spaces=True)
+                except Exception:
+                    filename_edit.click_input()
+                    pyperclip.copy(target)
+                    pyautogui.hotkey("ctrl", "a")
+                    pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.3)
+                pyautogui.press("enter")
+            else:
+                # Native dialogs in some builds have no UIA Edit control at
+                # all. Alt+N focuses the filename field without touching the
+                # file list or opening a context menu.
+                pyautogui.hotkey("alt", "n")
                 pyperclip.copy(target)
                 pyautogui.hotkey("ctrl", "a")
                 pyautogui.hotkey("ctrl", "v")
                 time.sleep(0.3)
-            try:
-                value = " ".join(filename_edit.texts()).strip()
-            except Exception:
-                value = ""
-            if path.name.casefold() not in value.casefold() and target.casefold() not in value.casefold():
-                raise RuntimeError(f"Не удалось ввести путь в поле имени файла: {target}")
-
-        open_button = next(
-            (
-                button
-                for button in dialog.descendants(control_type="Button")
-                if button.window_text().strip().casefold() in {"открыть", "open"}
-            ),
-            None,
-        )
-        if open_button is not None:
-            open_button.click_input()
-        else:
-            pyautogui.press("enter")
+                pyautogui.press("enter")
         time.sleep(1)
     if not manual_file:
         # If the native dialog stayed open, the file was not accepted. Do not
