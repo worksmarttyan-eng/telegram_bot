@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 import time
 from datetime import datetime, time as dt_time
 from pathlib import Path
@@ -585,7 +586,11 @@ def main():
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument("--inbox", type=Path, default=Path("automation_inbox"))
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
     url = os.environ["SUPABASE_URL"]
     key = os.environ["SUPABASE_SERVICE_KEY"]
     client = QueueClient(url, key)
