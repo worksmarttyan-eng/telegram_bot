@@ -654,8 +654,18 @@ def context_action(window, list_control, title: str):
         list_control.right_click_input()
     time.sleep(0.5)
     if title == "Скопировать аккаунты в буфер обмена":
-        # The custom popup is not exposed consistently to UIA. Its visible
-        # order is stable and this item is the fifth entry.
+        # Prefer the real menu item when the popup exposes it. The keyboard
+        # fallback is kept for VK Manager builds whose custom popup is not
+        # exposed through UIA.
+        menu_item = find_menu_item(title)
+        if menu_item is not None:
+            try:
+                menu_item.click_input()
+                time.sleep(0.8)
+                return
+            except Exception:
+                pass
+        # The visible order is stable and this item is the fifth entry.
         pyautogui.press("home")
         pyautogui.press("down", presses=4, interval=0.1)
         pyautogui.press("enter")
@@ -725,13 +735,13 @@ def run_task_and_copy_result(window, selected_count: int, max_wait_seconds: int 
     else:
         raise RuntimeError("VKAccountsManager не сообщил о завершении задания")
     select_imported_rows(window, selected_count)
-    return copy_result(window)
+    return copy_result(window, selected_count)
 
 
 def copy_imported_accounts(window, selected_count: int) -> str:
     """Copy only the accounts appended by the current order."""
     select_imported_rows(window, selected_count)
-    result = copy_result(window)
+    result = copy_result(window, selected_count)
     result_count = sum(1 for line in result.splitlines() if line.strip())
     if result_count < selected_count:
         raise ResultVerificationError(
@@ -775,16 +785,48 @@ def delete_red_rows(window) -> int:
     return len(points)
 
 
-def copy_result(window) -> str:
+def copy_result(window, expected_count: int | None = None) -> str:
     rows = account_list(window)
     # Never use Ctrl+A: it would replace the intended selection with the
     # entire table.  context_action right-clicks a visibly blue row and keeps
     # the existing multi-selection intact.
-    context_action(window, rows, "Скопировать аккаунты в буфер обмена")
-    result = pyperclip.paste()
-    if not result.strip():
-        raise ResultVerificationError("VKAccountsManager скопировал пустой результат")
-    return result
+    sentinel = f"__VK_AUTOMATION_CLIPBOARD_SENTINEL__{time.time_ns()}"
+    for attempt in range(2):
+        pyperclip.copy(sentinel)
+        context_action(window, rows, "Скопировать аккаунты в буфер обмена")
+        deadline = time.time() + 6
+        result = ""
+        while time.time() < deadline:
+            result = pyperclip.paste()
+            if result.strip() and result != sentinel:
+                break
+            time.sleep(0.2)
+
+        lines = [line for line in result.splitlines() if line.strip()]
+        lower_result = result.casefold()
+        invalid_clipboard_markers = (
+            "py -3.13",
+            "automation_worker.py",
+            "invoke-webrequest",
+            "powershell",
+            "ps c:\\",
+        )
+        valid = bool(lines) and not any(
+            marker in lower_result for marker in invalid_clipboard_markers
+        )
+        if expected_count is not None:
+            valid = valid and len(lines) >= expected_count
+        if valid:
+            logging.info("Копирование подтверждено: строк в буфере %s", len(lines))
+            return result
+        if attempt == 0:
+            logging.warning(
+                "Буфер не содержит корректный результат VK Manager; повторяю копирование"
+            )
+            time.sleep(0.5)
+    raise ResultVerificationError(
+        "VKAccountsManager не подтвердил копирование аккаунтов: в буфере остались другие данные"
+    )
 
 
 def download_sources(order: dict, inbox: Path, shop_api_key: str):
