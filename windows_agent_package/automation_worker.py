@@ -125,11 +125,16 @@ def import_file(window, path: Path):
     dialog = dialogs[-1] if dialogs else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
+    dialog.set_focus()
     edits = dialog.descendants(control_type="Edit")
-    if not edits:
-        raise RuntimeError("Поле имени файла не найдено")
-    edits[-1].set_edit_text(str(path))
-    pyautogui.press("enter")
+    if edits:
+        edits[-1].set_edit_text(str(path))
+        pyautogui.press("enter")
+    else:
+        # Fallback for the native dialog when UIA exposes no Edit control.
+        pyautogui.hotkey("alt", "n")
+        pyautogui.write(str(path), interval=0.01)
+        pyautogui.press("enter")
     time.sleep(1)
 
 
