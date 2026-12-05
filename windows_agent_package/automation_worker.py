@@ -268,6 +268,20 @@ def import_file(window, path: Path, manual_file: bool = False):
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
     time.sleep(0.8)
+    try:
+        app_pid = window.element_info.process_id
+    except Exception:
+        app_pid = None
+
+    def is_app_dialog(candidate) -> bool:
+        """Reject file dialogs belonging to Telegram/Explorer/other apps."""
+        if not app_pid:
+            return True
+        try:
+            return candidate.element_info.process_id == app_pid
+        except Exception:
+            return False
+
     dialog = None
     dialog_backend = None
     dialog_candidates = []
@@ -276,7 +290,9 @@ def import_file(window, path: Path, manual_file: bool = False):
             candidates = Desktop(backend=backend).windows(
                 title_re=r".*(Выберите файл|Choose File|Select File).*"
             )
-            dialog_candidates.extend((backend, item) for item in candidates)
+            dialog_candidates.extend(
+                (backend, item) for item in candidates if is_app_dialog(item)
+            )
         except Exception:
             continue
     # Prefer the UIA wrapper first. This is the wrapper used by the known
@@ -305,6 +321,7 @@ def import_file(window, path: Path, manual_file: bool = False):
                     for item in Desktop(backend=backend).windows(
                         title_re=r".*(Выберите файл|Choose File|Select File).*"
                     )
+                    if is_app_dialog(item)
                 )
             except Exception:
                 continue
