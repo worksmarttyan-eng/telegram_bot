@@ -393,6 +393,65 @@ $$;
 
 grant execute on function public.attach_automation_external_order(uuid, text) to anon, authenticated, service_role;
 
+-- Owner-only test order for checking the complete MQ19 worker path without a
+-- purchase, balance charge, or direct INSERT permission on automation_orders.
+create or replace function public.create_automation_test_order(
+    p_owner_id bigint,
+    p_employee_id bigint,
+    p_ad_method text,
+    p_external_order_id text,
+    p_source_files jsonb
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    expected_owner bigint;
+    order_row automation_orders;
+begin
+    select owner_telegram_id into expected_owner
+    from purchase_bot_settings
+    where key = 'owner';
+
+    if p_owner_id is distinct from expected_owner then
+        return jsonb_build_object('success', false, 'message', 'Недоступно.');
+    end if;
+    if p_ad_method not in ('1.0', '2.0') then
+        return jsonb_build_object('success', false, 'message', 'Некорректный метод теста.');
+    end if;
+    if not exists (
+        select 1
+        from automation_task_bindings
+        where employee_id = p_employee_id
+          and ad_method = p_ad_method
+          and active
+    ) then
+        return jsonb_build_object('success', false, 'message', 'Для MQ19 не найдена активная привязка задания.');
+    end if;
+    if nullif(trim(p_external_order_id), '') is null then
+        return jsonb_build_object('success', false, 'message', 'Не указан идентификатор тестового заказа.');
+    end if;
+    if jsonb_typeof(coalesce(p_source_files, '[]'::jsonb)) <> 'array'
+       or jsonb_array_length(coalesce(p_source_files, '[]'::jsonb)) <> 1 then
+        return jsonb_build_object('success', false, 'message', 'Для теста нужен ровно один исходный файл.');
+    end if;
+
+    insert into automation_orders (
+        employee_id, buyer_name, ad_method, quantity, source_files,
+        processing_status, delivery_status, external_order_id
+    ) values (
+        p_employee_id, 'Тест воркера MQ19', p_ad_method, 1, p_source_files,
+        'paid', 'not_sent', trim(p_external_order_id)
+    ) returning * into order_row;
+
+    return jsonb_build_object('success', true, 'order', row_to_json(order_row));
+end;
+$$;
+
+grant execute on function public.create_automation_test_order(bigint, bigint, text, text, jsonb)
+    to anon, authenticated, service_role;
+
 -- Existing employees from the bot, matched to the confirmed task names.
 insert into public.automation_task_bindings (employee_id, ad_method, task_name, task_key)
 values

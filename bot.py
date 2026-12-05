@@ -184,24 +184,17 @@ def create_automation_test_order(ad_method: str):
         "test_mode": True,
     }]
     external_order_id = f"TEST-MQ19-{uuid.uuid4().hex[:12]}"
-    rows = server_rest_request(
-        "POST",
-        "automation_orders",
-        payload={
-            "employee_id": AUTOMATION_TEST_EMPLOYEE_ID,
-            "buyer_name": "Тест воркера MQ19",
-            "ad_method": ad_method,
-            "quantity": 1,
-            "source_files": source_files,
-            "processing_status": "paid",
-            "delivery_status": "not_sent",
-            "external_order_id": external_order_id,
-        },
-        extra_headers={"Prefer": "return=representation"},
-    ) or []
-    if not rows:
-        raise RuntimeError("Тестовый заказ не добавлен в очередь")
-    return rows[0]
+    result = cloud_db.rpc("create_automation_test_order", {
+        "p_owner_id": OWNER_ID,
+        "p_employee_id": AUTOMATION_TEST_EMPLOYEE_ID,
+        "p_ad_method": ad_method,
+        "p_external_order_id": external_order_id,
+        "p_source_files": source_files,
+    }).execute()
+    data = result.data or {}
+    if not data.get("success"):
+        raise RuntimeError(data.get("message", "Тестовый заказ не добавлен в очередь"))
+    return data["order"]
 
 
 def automation_snapshot():

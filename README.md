@@ -37,7 +37,11 @@ python bot.py
 3. Worker подтверждает появление аккаунтов в VKAccountsManager и передаёт результат Railway.
 4. Railway отправляет подтверждённый итоговый TXT владельцу заказа. Исходный файл не выдаётся как итоговый.
 
-Перед запуском выполните `automation_queue.sql` в Supabase SQL Editor. На Railway задайте `SUPABASE_SERVICE_KEY` для серверной доставки. На Windows задайте `SUPABASE_URL`, отдельный `SUPABASE_WORKER_KEY` и `WINDOWS_AGENT_ID`, затем запустите `windows_agent_package\run_worker.ps1`.
+Перед запуском выполните `automation_queue.sql` в Supabase SQL Editor. После
+обновления файла повторно выполните его, чтобы добавить RPC для тестовой
+кнопки MQ19. На Railway задайте `SUPABASE_SERVICE_KEY` для серверной доставки.
+На Windows задайте `SUPABASE_URL`, отдельный `SUPABASE_WORKER_KEY` и
+`WINDOWS_AGENT_ID`, затем запустите `windows_agent_package\run_worker.ps1`.
 
 Команды администратора:
 
