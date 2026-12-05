@@ -406,11 +406,9 @@ def import_file(window, path: Path, manual_file: bool = False):
                     continue
                 if matches_target(value):
                     return True
-            # Some UIA providers do not expose the updated value back to the
-            # caller. set_edit_text still sends WM_SETTEXT to the native edit,
-            # so treat a successful call as valid when no readable value is
-            # available.
-            return True
+            # If UIA cannot read the value back, let the native HWND fallback
+            # handle it instead of assuming that the field changed.
+            return False
 
         def set_native_edit_text(dialog_handle: int) -> bool:
             """Set a native file-dialog Edit control without keyboard input."""
@@ -461,17 +459,19 @@ def import_file(window, path: Path, manual_file: bool = False):
         except Exception:
             pass
         path_set = False
-        for filename_edit in edit_wrappers:
-            if set_edit_text_exact(filename_edit):
+        # Prefer the native HWND route. It writes the exact Unicode path and
+        # does not depend on the current keyboard layout or clipboard state.
+        for _backend, candidate in dialog_candidates:
+            try:
+                handle = int(candidate.handle)
+            except Exception:
+                continue
+            if set_native_edit_text(handle):
                 path_set = True
                 break
         if not path_set:
-            for _backend, candidate in dialog_candidates:
-                try:
-                    handle = int(candidate.handle)
-                except Exception:
-                    continue
-                if set_native_edit_text(handle):
+            for filename_edit in edit_wrappers:
+                if set_edit_text_exact(filename_edit):
                     path_set = True
                     break
         if not path_set:
