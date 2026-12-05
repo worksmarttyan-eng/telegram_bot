@@ -1,8 +1,8 @@
 """Windows queue worker for VKAccountsManager.
 
-The first execution mode imports a queued file into the configured task and
-stops for review. Automatic task start is opt-in with --run-task because it
-changes state in VKAccountsManager.
+The default execution mode imports a queued file, copies the newly added
+accounts, sends the TXT result, and then removes visibly red rows. Optional
+task execution remains available with --run-task.
 """
 from __future__ import annotations
 
@@ -19,7 +19,10 @@ from zoneinfo import ZoneInfo
 import pyautogui
 import pyperclip
 import requests
+from PIL import ImageGrab
 from pywinauto import Desktop
+
+from red_rows_probe import detect_red_rows
 
 WINDOW_TITLE_RE = r"VKAccountsManager.*"
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -397,6 +400,47 @@ def run_task_and_copy_result(window, selected_count: int, max_wait_seconds: int 
     return copy_result(window)
 
 
+def copy_imported_accounts(window, selected_count: int) -> str:
+    """Copy only the accounts appended by the current order."""
+    select_last_rows(window, selected_count)
+    return copy_result(window)
+
+
+def delete_red_rows(window) -> int:
+    """Delete every visibly red table row after the result is copied."""
+    window.set_focus()
+    time.sleep(0.4)
+    rect = window.rectangle()
+    screenshot = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom))
+    groups = detect_red_rows(screenshot, max(80, int(screenshot.width * 0.12)))
+    if not groups:
+        logging.info("Красных строк не найдено")
+        return 0
+
+    click_x = rect.left + 40
+    points = [(click_x, rect.top + (start + end) // 2) for start, end in groups]
+    pyautogui.click(*points[0])
+    time.sleep(0.2)
+    pyautogui.keyDown("ctrl")
+    try:
+        for point in points[1:]:
+            pyautogui.click(*point)
+            time.sleep(0.1)
+    finally:
+        pyautogui.keyUp("ctrl")
+
+    # Delete the whole selected group with one context-menu action.
+    pyautogui.rightClick(*points[-1])
+    time.sleep(0.4)
+    pyautogui.press("delete")
+    time.sleep(0.6)
+    # VKAccountsManager focuses the affirmative button in its confirmation.
+    pyautogui.press("enter")
+    time.sleep(1.0)
+    logging.info("Удалено красных строк: %s", len(points))
+    return len(points)
+
+
 def copy_result(window) -> str:
     rows = account_list(window)
     # Never use Ctrl+A: it would replace the intended selection with the
@@ -466,19 +510,20 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
         select_task(window, binding["task_name"])
         for path in paths:
             import_file(window, path, manual_file=manual_file)
-        if not run_task:
-            client.update(order_id, {
-                "processing_status": "needs_review",
-                "task_binding_id": binding["id"],
-                "error_message": "Файл импортирован; запуск отключён без --run-task.",
-            })
-            notify(telegram_token, employee_id, "Файл загружен в VKAccountsManager и ожидает запуска тестовой обработки.")
-            return
         selected_count = sum(source_record_count(path) for path in paths)
-        result_text = run_task_and_copy_result(window, selected_count)
+        if run_task:
+            result_text = run_task_and_copy_result(window, selected_count)
+        else:
+            result_text = copy_imported_accounts(window, selected_count)
         result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
         result_path.write_text(result_text, encoding="utf-8")
         send_document(telegram_token, employee_id, result_path)
+        cleanup_error = None
+        try:
+            delete_red_rows(window)
+        except Exception as exc:
+            cleanup_error = str(exc)
+            logging.exception("Ошибка удаления красных строк в заказе %s", order_id)
         client.update(order_id, {
             "processing_status": "completed",
             "delivery_status": "sent",
@@ -486,13 +531,23 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
             "result_files": [{"filename": result_path.name, "path": str(result_path)}],
             "completed_at": datetime.now().astimezone().isoformat(),
             "delivered_at": datetime.now().astimezone().isoformat(),
-            "error_message": None,
+            "error_message": cleanup_error,
         })
-        notify(telegram_token, employee_id, "Обработанный файл из VKAccountsManager отправлен в Telegram.")
+        message = (
+            "Обработанный файл из VKAccountsManager отправлен в Telegram."
+            if run_task
+            else "Новый заказ добавлен в VKAccountsManager; файл со скопированными аккаунтами отправлен в Telegram."
+        )
+        notify(telegram_token, employee_id, message)
         notify_owner(
             telegram_token,
-            f"Обработанный файл отправлен сотруднику. Заказ: {order_id}; сотрудник: {employee_id}.",
+            f"Файл отправлен сотруднику. Заказ: {order_id}; сотрудник: {employee_id}.",
         )
+        if cleanup_error:
+            notify_owner(
+                telegram_token,
+                f"Файл отправлен, но красные строки не удалены автоматически. Заказ: {order_id}; причина: {cleanup_error}",
+            )
     except Exception as exc:
         logging.exception("Ошибка заказа %s", order_id)
         client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})

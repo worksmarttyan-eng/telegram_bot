@@ -28,8 +28,7 @@ Write-Host "Source file: $FilePath" -ForegroundColor DarkCyan
 
 & py -3.13 $worker `
     --force-order $OrderId `
-    --file $FilePath `
-    --run-task
+    --file $FilePath
 
 if ($LASTEXITCODE -ne 0) {
     throw "Worker exited with code $LASTEXITCODE"
