@@ -170,20 +170,21 @@ def import_file(window, path: Path):
         pyperclip.copy(str(path))
         pyautogui.hotkey("ctrl", "a")
         pyautogui.hotkey("ctrl", "v")
+    # Always click the native Open button. Enter is unreliable here because
+    # the filename field can keep keyboard focus without submitting the
+    # dialog.
+    open_button = next(
+        (
+            button
+            for button in dialog.descendants(control_type="Button")
+            if button.window_text().strip().lower() in {"открыть", "open"}
+        ),
+        None,
+    )
+    if open_button is not None:
+        open_button.click_input()
+    else:
         pyautogui.press("enter")
-    if file_items:
-        open_button = next(
-            (
-                button
-                for button in dialog.descendants(control_type="Button")
-                if button.window_text().strip().lower() in {"открыть", "open"}
-            ),
-            None,
-        )
-        if open_button is not None:
-            open_button.click_input()
-        else:
-            pyautogui.press("enter")
     logging.info("Импорт: нажато «Открыть» (%.1f с)", time.monotonic() - started)
     # Give the importer time to read the file. UIA row counting is both slow
     # and unreliable for this virtualized grid, so it must not delay the first
