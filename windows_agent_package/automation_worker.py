@@ -147,11 +147,14 @@ def import_file(window, path: Path):
     time.sleep(0.8)
     logging.info("Импорт: меню выбора файла открыто (%.1f с)", time.monotonic() - started)
 
-    dialogs = [
-        w for w in Desktop(backend="uia").windows()
-        if w.window_text() and "VKAccountsManager" not in w.window_text()
-    ]
+    # Do not use the last non-VK window: a Windows Explorer context menu can
+    # appear there and receive the next click. Bind to the actual native file
+    # dialog title instead.
+    dialogs = Desktop(backend="uia").windows(title_re=r"Выберите файл.*")
     dialog = dialogs[-1] if dialogs else None
+    if dialog is None:
+        dialogs = Desktop(backend="uia").windows(title_re=r".*Choose File.*")
+        dialog = dialogs[-1] if dialogs else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
