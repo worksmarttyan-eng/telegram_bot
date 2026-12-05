@@ -269,7 +269,9 @@ def import_file(window, path: Path, manual_file: bool = False):
     blank_y = max(table_rect.top + 8, table_rect.bottom - 12)
     pyautogui.click(blank_x, blank_y)
     time.sleep(0.2)
-    pyautogui.rightClick(blank_x, blank_y)
+    # Shift+F10 opens VK Manager's context menu without selecting the old row
+    # under the mouse pointer.
+    pyautogui.hotkey("shift", "f10")
     time.sleep(0.5)
     # Stable VKAccountsManager path: Add accounts -> VKTalker file.
     # Do not click a visible row in the native dialog: depending on the
@@ -296,28 +298,35 @@ def import_file(window, path: Path, manual_file: bool = False):
     dialog = None
     dialog_backend = None
     dialog_candidates = []
-    for backend in ("uia", "win32"):
-        try:
-            candidates = Desktop(backend=backend).windows(
-                title_re=r".*(Выберите файл|Choose File|Select File).*"
-            )
-            dialog_candidates.extend(
-                (backend, item) for item in candidates if is_app_dialog(item)
-            )
-        except Exception:
-            continue
-    # Prefer the UIA wrapper first. This is the wrapper used by the known
-    # working 531fb55 sequence; the Win32 wrapper can expose the same dialog
-    # but fail to activate its Open button.
-    for backend, candidate in dialog_candidates:
-        try:
-            if candidate.descendants(control_type="Edit"):
-                dialog_backend, dialog = backend, candidate
-                break
-        except Exception:
-            continue
-    if dialog is None and dialog_candidates:
-        dialog_backend, dialog = dialog_candidates[-1]
+    # The submenu can take a moment to create the native dialog. Poll briefly
+    # instead of declaring failure while VK Manager is still opening it.
+    for _ in range(12):
+        dialog_candidates = []
+        for backend in ("uia", "win32"):
+            try:
+                candidates = Desktop(backend=backend).windows(
+                    title_re=r".*(Выберите файл|Choose File|Select File).*"
+                )
+                dialog_candidates.extend(
+                    (backend, item) for item in candidates if is_app_dialog(item)
+                )
+            except Exception:
+                continue
+        # Prefer the UIA wrapper first. This is the wrapper used by the known
+        # working 531fb55 sequence; the Win32 wrapper can expose the same
+        # dialog but fail to activate its Open button.
+        for backend, candidate in dialog_candidates:
+            try:
+                if candidate.descendants(control_type="Edit"):
+                    dialog_backend, dialog = backend, candidate
+                    break
+            except Exception:
+                continue
+        if dialog is None and dialog_candidates:
+            dialog_backend, dialog = dialog_candidates[-1]
+        if dialog is not None:
+            break
+        time.sleep(0.25)
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
