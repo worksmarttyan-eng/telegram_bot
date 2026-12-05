@@ -173,7 +173,13 @@ def automation_snapshot():
     return data
 
 
-def server_rest_request(method: str, table: str, params: dict | None = None, payload: dict | None = None):
+def server_rest_request(
+    method: str,
+    table: str,
+    params: dict | None = None,
+    payload: dict | None = None,
+    extra_headers: dict | None = None,
+):
     """Use the correct header shape for legacy JWT and new sb_* keys."""
     if not SUPABASE_SERVER_KEY:
         raise RuntimeError("SUPABASE_SERVICE_KEY не задан")
@@ -183,6 +189,8 @@ def server_rest_request(method: str, table: str, params: dict | None = None, pay
     }
     if not SUPABASE_SERVER_KEY.startswith("sb_"):
         headers["Authorization"] = f"Bearer {SUPABASE_SERVER_KEY}"
+    if extra_headers:
+        headers.update(extra_headers)
     response = requests.request(
         method,
         f"{SUPABASE_URL.rstrip('/')}/rest/v1/{table}",
@@ -226,6 +234,7 @@ async def deliver_automation_results(bot: Bot):
                         "delivery_status": "in.(not_sent,error)",
                     },
                     payload={"delivery_status": "sending"},
+                    extra_headers={"Prefer": "return=representation"},
                 ) or []
                 if not claimed:
                     logging.info("Automation delivery claim skipped: %s", order_id)
