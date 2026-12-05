@@ -523,7 +523,7 @@ def collect_result(client: QueueClient, order: dict, inbox: Path, telegram_token
 def main():
     parser = argparse.ArgumentParser(description="Очередь файлов для VKAccountsManager")
     parser.add_argument("--once", action="store_true", help="обработать одно задание и завершиться")
-    parser.add_argument("--run-task", action="store_true", help="зарезервировано для подтверждённого автозапуска")
+    parser.add_argument("--run-task", action="store_true", help="после импорта запустить задачу и отправить результат")
     parser.add_argument("--manual-file", action="store_true", help="после открытия диалога выбрать файл вручную")
     parser.add_argument("--force-order", help="принудительно обработать конкретную заявку")
     parser.add_argument("--collect-order", help="скопировать готовый результат и отправить его сотруднику")
