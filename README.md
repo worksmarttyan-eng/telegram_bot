@@ -45,4 +45,11 @@ python bot.py
 /automation_bind TELEGRAM_ID 1.0 Название задания
 /automation_unbind TELEGRAM_ID 1.0
 /automation_schedule 15:00 23:59:59
+/automation_owner_files
+/automation_owner_files all
 ```
+
+`/automation_owner_files` отправляет владельцу исходные файлы проблемных или
+невыданных заказов для ручной выдачи. Вариант `all` отправляет исходные файлы
+всех сохранённых заказов. Команда не запускает повторную обработку и не меняет
+статусы заказов.

@@ -203,6 +203,68 @@ def server_rest_request(
     return response.json() if response.content else []
 
 
+def owner_source_orders(include_completed: bool = False):
+    """Return stored source files for owner recovery delivery."""
+    rows = server_rest_request(
+        "GET",
+        "automation_orders",
+        params={
+            "select": "id,employee_id,buyer_name,ad_method,quantity,processing_status,delivery_status,external_order_id,source_files,created_at",
+            "order": "created_at.asc",
+            "limit": "500",
+        },
+    ) or []
+    if include_completed:
+        return rows
+    return [
+        row for row in rows
+        if row.get("processing_status") != "completed"
+        or row.get("delivery_status") != "sent"
+    ]
+
+
+def owner_backup_filename(order: dict, source_name: str) -> str:
+    order_label = str(order.get("external_order_id") or order.get("id") or "unknown")
+    order_label = order_label.replace("/", "_").replace("\\", "_")
+    source_name = os.path.basename(source_name or "source.txt")
+    return f"backup_order_{order_label}_{source_name}"
+
+
+async def send_owner_source_files(bot: Bot, orders: list[dict]):
+    """Send stored purchase files to the owner without changing order state."""
+    sent = 0
+    failures = []
+    for order in orders:
+        source_files = order.get("source_files") or []
+        for source in source_files:
+            filename = source.get("filename") or "source.txt"
+            payload = source.get("content_base64")
+            if not payload:
+                failures.append(f"{order.get('id')}: {filename} — отсутствует содержимое")
+                continue
+            try:
+                content = base64.b64decode(payload, validate=True)
+                caption = (
+                    "Резервная копия исходного товара\n"
+                    f"Заказ: {order.get('external_order_id') or order.get('id')}\n"
+                    f"Покупатель: {order.get('buyer_name') or order.get('employee_id')}\n"
+                    f"Статус: {order.get('processing_status')} / {order.get('delivery_status')}"
+                )
+                await bot.send_document(
+                    OWNER_ID,
+                    BufferedInputFile(
+                        content,
+                        filename=owner_backup_filename(order, filename),
+                    ),
+                    caption=caption,
+                )
+                sent += 1
+            except Exception as exc:
+                logging.exception("Не удалось отправить владельцу исходный файл заказа %s", order.get("id"))
+                failures.append(f"{order.get('id')}: {filename} — {exc}")
+    return sent, failures
+
+
 async def deliver_automation_results(bot: Bot):
     """Deliver verified worker results from Railway and never re-run VK work."""
     if not os.getenv("SUPABASE_SERVICE_KEY"):
@@ -572,6 +634,29 @@ async def execute_approved_purchase(bot: Bot, request: dict):
                         OWNER_ID,
                         f"ВНИМАНИЕ: покупка №{order['order_id']} завершена, но в очередь VKAccountsManager не добавлена. Причина: {exc}",
                     )
+                if automation_order and OWNER_ID:
+                    # Keep an owner-side recovery copy immediately after the
+                    # purchase. This does not alter processing or delivery
+                    # status and lets the owner manually fulfill a failed
+                    # order without asking the shop for the file again.
+                    backup_order = {
+                        **automation_order,
+                        "employee_id": employee_id,
+                        "buyer_name": request["employee_name"],
+                        "ad_method": position["ad_method"],
+                        "quantity": quantity,
+                        "processing_status": "paid",
+                        "delivery_status": "not_sent",
+                        "external_order_id": order["order_id"],
+                        "source_files": source_files,
+                    }
+                    sent_count, backup_failures = await send_owner_source_files(bot, [backup_order])
+                    if backup_failures:
+                        await bot.send_message(
+                            OWNER_ID,
+                            f"ВНИМАНИЕ: резервная копия покупки №{order['order_id']} отправлена частично: "
+                            f"{sent_count} файл(ов), ошибок: {len(backup_failures)}.",
+                        )
             if delivered_files and not automation_requested:
                 # Products without a VK Manager workflow are delivered as-is.
                 for filename, file_bytes in delivered_files:
@@ -756,6 +841,29 @@ async def automation_bind(message: Message):
         "p_task_key": None, "p_active": True,
     }).execute().data or {}
     await message.answer("Привязка сохранена." if result.get("success") else result.get("message", "Не удалось сохранить привязку."))
+
+
+@router.message(Command("automation_owner_files"))
+async def automation_owner_files(message: Message):
+    """Owner-only recovery export; it never reprocesses or changes orders."""
+    if message.from_user.id != OWNER_ID:
+        return
+    include_completed = len((message.text or "").split()) > 1 and (message.text or "").split()[1].casefold() == "all"
+    try:
+        orders = owner_source_orders(include_completed=include_completed)
+        orders = [order for order in orders if order.get("source_files")]
+        if not orders:
+            await message.answer("Сохранённых исходных файлов для отправки не найдено.")
+            return
+        sent_count, failures = await send_owner_source_files(message.bot, orders)
+        scope = "всех заказов" if include_completed else "проблемных и невыданных заказов"
+        text = f"Резервная выдача владельцу завершена: отправлено файлов — {sent_count} ({scope})."
+        if failures:
+            text += f" Не отправлено: {len(failures)}."
+        await message.answer(text)
+    except Exception as exc:
+        logging.exception("Не удалось выполнить резервную выдачу владельцу")
+        await message.answer(f"Не удалось отправить резервные файлы: {exc}")
 
 
 @router.message(Command("automation_unbind"))
