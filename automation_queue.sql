@@ -33,6 +33,7 @@ create table if not exists public.automation_orders (
     employee_id bigint not null references public.employees(telegram_id),
     ad_method text not null check (ad_method in ('1.0', '2.0')),
     quantity integer not null check (quantity > 0),
+    source_files jsonb not null default '[]'::jsonb,
     task_binding_id uuid references public.automation_task_bindings(id) on delete set null,
     processing_status text not null default 'waiting_schedule' check (processing_status in (
         'waiting_schedule', 'waiting_program', 'waiting_binding', 'processing', 'completed', 'error', 'needs_review'
