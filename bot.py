@@ -1096,7 +1096,18 @@ async def owner_report(message: Message):
         await message.answer("Сотрудников пока нет.")
         return
     total = sum(row[2] for row in rows)
-    text = [f"Отчет по сотрудникам\nОбщий расход: {total:.2f}\n"]
+    total_purchases = sum(row[3] for row in rows)
+    total_quantity = sum(row[4] for row in rows)
+    text = [
+        "📊 ОТЧЁТ ПО СОТРУДНИКАМ",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"💰 Общий расход: {total:.2f} USDT",
+        f"🛒 Всего покупок: {total_purchases}",
+        f"📦 Всего единиц: {total_quantity} шт.",
+        "",
+        "👥 ПОКУПАТЕЛИ",
+        "",
+    ]
     total_method_orders = {"1.0": 0, "2.0": 0}
     total_method_quantities = {"1.0": 0, "2.0": 0}
     for name, username, amount, count, quantity, employee_method_orders, employee_method_quantities in rows:
@@ -1105,16 +1116,18 @@ async def owner_report(message: Message):
             total_method_orders[method] += employee_method_orders[method]
             total_method_quantities[method] += employee_method_quantities[method]
         text.append(
-            f"• {label}: {amount:.2f} — покупок: {count}, количество: {quantity} шт.\n"
-            f"  Реклама 1.0: {employee_method_orders['1.0']} покупок / "
-            f"{employee_method_quantities['1.0']} шт.; "
-            f"2.0: {employee_method_orders['2.0']} покупок / "
-            f"{employee_method_quantities['2.0']} шт."
+            f"👤 {label}\n"
+            f"   💳 Расход: {amount:.2f} USDT\n"
+            f"   🛒 Покупок: {count}  |  📦 Количество: {quantity} шт.\n"
+            f"   1.0 — {employee_method_orders['1.0']} пок. / {employee_method_quantities['1.0']} шт.\n"
+            f"   2.0 — {employee_method_orders['2.0']} пок. / {employee_method_quantities['2.0']} шт.\n"
+            "────────────────────"
         )
     text.append(
-        "\nИтого по методам рекламы:\n"
-        f"• 1.0: {total_method_orders['1.0']} покупок / {total_method_quantities['1.0']} шт.\n"
-        f"• 2.0: {total_method_orders['2.0']} покупок / {total_method_quantities['2.0']} шт."
+        "\n📈 ИТОГО ПО МЕТОДАМ РЕКЛАМЫ\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔹 1.0 — {total_method_orders['1.0']} покупок / {total_method_quantities['1.0']} шт.\n"
+        f"🔹 2.0 — {total_method_orders['2.0']} покупок / {total_method_quantities['2.0']} шт."
     )
     await message.answer("\n".join(text))
 
