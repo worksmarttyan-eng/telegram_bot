@@ -229,6 +229,11 @@ def run_task_and_copy_result(window, max_wait_seconds: int = 900) -> str:
             break
     else:
         raise RuntimeError("VKAccountsManager не сообщил о завершении задания")
+    return copy_result(window)
+
+
+def copy_result(window) -> str:
+    rows = account_list(window)
     rows.click_input()
     pyautogui.hotkey("ctrl", "a")
     context_action(window, rows, "Копировать аккаунты в буфер обмена")
@@ -315,11 +320,41 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
         notify(telegram_token, employee_id, f"Не удалось обработать файл в VKAccountsManager: {exc}")
 
 
+def collect_result(client: QueueClient, order: dict, inbox: Path, telegram_token: str):
+    order_id = order["id"]
+    employee_id = int(order["employee_id"])
+    try:
+        binding = client.binding(employee_id, order["ad_method"])
+        if not binding:
+            raise RuntimeError(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
+        window = main_window()
+        select_task(window, binding["task_name"])
+        result_text = copy_result(window)
+        result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(result_text, encoding="utf-8")
+        send_document(telegram_token, employee_id, result_path)
+        client.update(order_id, {
+            "processing_status": "completed",
+            "delivery_status": "sent",
+            "task_binding_id": binding["id"],
+            "result_files": [{"filename": result_path.name, "path": str(result_path)}],
+            "completed_at": datetime.now().astimezone().isoformat(),
+            "delivered_at": datetime.now().astimezone().isoformat(),
+            "error_message": None,
+        })
+        notify(telegram_token, employee_id, "Обработанный файл из VKAccountsManager отправлен в Telegram.")
+    except Exception as exc:
+        logging.exception("Ошибка выдачи результата %s", order_id)
+        client.update(order_id, {"processing_status": "error", "error_message": str(exc)[:1000]})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Очередь файлов для VKAccountsManager")
     parser.add_argument("--once", action="store_true", help="обработать одно задание и завершиться")
     parser.add_argument("--run-task", action="store_true", help="зарезервировано для подтверждённого автозапуска")
     parser.add_argument("--force-order", help="принудительно обработать конкретную заявку")
+    parser.add_argument("--collect-order", help="скопировать готовый результат и отправить его сотруднику")
     parser.add_argument("--file", action="append", dest="local_files", help="локальный файл для --force-order; можно указать несколько")
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument("--inbox", type=Path, default=Path("automation_inbox"))
@@ -336,6 +371,12 @@ def main():
         if not args.local_files:
             raise RuntimeError("Для --force-order укажите хотя бы один --file")
         process_one(client, order, args.inbox, args.run_task, token, args.local_files)
+        return
+    if args.collect_order:
+        order = client.order(args.collect_order)
+        if not order:
+            raise RuntimeError(f"Заявка не найдена: {args.collect_order}")
+        collect_result(client, order, args.inbox, token)
         return
     while True:
         settings = client.settings()
