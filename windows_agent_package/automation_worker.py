@@ -53,6 +53,16 @@ class QueueClient:
         response.raise_for_status()
         return (response.json() or [None])[0]
 
+    def order(self, order_id: str):
+        response = requests.get(
+            f"{self.base}/automation_orders",
+            params={"select": "*", "id": f"eq.{order_id}", "limit": "1"},
+            headers=self.headers,
+            timeout=30,
+        )
+        response.raise_for_status()
+        return (response.json() or [None])[0]
+
     def binding(self, employee_id: int, ad_method: str):
         params = {"select": "*", "employee_id": f"eq.{employee_id}", "ad_method": f"eq.{ad_method}", "active": "eq.true", "limit": "1"}
         response = requests.get(f"{self.base}/automation_task_bindings", params=params, headers=self.headers, timeout=30)
@@ -130,7 +140,7 @@ def notify(token: str, chat_id: int, text: str):
     requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=30).raise_for_status()
 
 
-def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str):
+def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, telegram_token: str, local_files=None):
     order_id = order["id"]
     employee_id = int(order["employee_id"])
     client.update(order_id, {"processing_status": "processing", "started_at": datetime.now().astimezone().isoformat()})
@@ -138,7 +148,10 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
         binding = client.binding(employee_id, order["ad_method"])
         if not binding:
             raise RuntimeError(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
-        paths = download_sources(order, inbox)
+        paths = [Path(path) for path in local_files] if local_files else download_sources(order, inbox)
+        for path in paths:
+            if not path.is_file():
+                raise RuntimeError(f"Локальный файл не найден: {path}")
         window = main_window()
         select_task(window, binding["task_name"])
         for path in paths:
@@ -161,6 +174,8 @@ def main():
     parser = argparse.ArgumentParser(description="Очередь файлов для VKAccountsManager")
     parser.add_argument("--once", action="store_true", help="обработать одно задание и завершиться")
     parser.add_argument("--run-task", action="store_true", help="зарезервировано для подтверждённого автозапуска")
+    parser.add_argument("--force-order", help="принудительно обработать конкретную заявку")
+    parser.add_argument("--file", action="append", dest="local_files", help="локальный файл для --force-order; можно указать несколько")
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument("--inbox", type=Path, default=Path("automation_inbox"))
     args = parser.parse_args()
@@ -169,6 +184,14 @@ def main():
     key = os.environ["SUPABASE_SERVICE_KEY"]
     client = QueueClient(url, key)
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    if args.force_order:
+        order = client.order(args.force_order)
+        if not order:
+            raise RuntimeError(f"Заявка не найдена: {args.force_order}")
+        if not args.local_files:
+            raise RuntimeError("Для --force-order укажите хотя бы один --file")
+        process_one(client, order, args.inbox, args.run_task, token, args.local_files)
+        return
     while True:
         settings = client.settings()
         if not settings.get("enabled", True):
