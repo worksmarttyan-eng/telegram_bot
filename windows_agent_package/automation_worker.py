@@ -1072,6 +1072,11 @@ def main():
         action="store_true",
         help="тестово удалить красные строки после ручного подтверждения, без импорта",
     )
+    parser.add_argument(
+        "--confirm-red-delete",
+        action="store_true",
+        help="подтвердить тестовое удаление параметром, без ввода в консоли",
+    )
     parser.add_argument("--collect-order", help="скопировать готовый результат и отправить его сотруднику")
     parser.add_argument("--file", action="append", dest="local_files", help="локальный файл для --force-order; можно указать несколько")
     parser.add_argument("--poll-seconds", type=int, default=30)
@@ -1124,10 +1129,11 @@ def main():
             if not groups:
                 logging.info("Красных строк нет; удаление не требуется")
                 return
-            answer = input("Введите DELETE для удаления найденных красных строк (иначе отмена): ").strip()
-            if answer != "DELETE":
-                logging.info("Тестовое удаление отменено; изменения не выполнены")
-                return
+            if not args.confirm_red_delete:
+                answer = input("Введите DELETE для удаления найденных красных строк (иначе отмена): ").strip()
+                if answer != "DELETE":
+                    logging.info("Тестовое удаление отменено; изменения не выполнены")
+                    return
             deleted = delete_red_rows(window)
             logging.info("Тестовое удаление завершено: удалено красных строк: %s", deleted)
             return
