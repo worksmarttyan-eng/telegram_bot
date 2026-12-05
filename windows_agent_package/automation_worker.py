@@ -271,6 +271,15 @@ def context_action(window, list_control, title: str):
         pyautogui.press("enter")
         time.sleep(0.8)
         return
+    if title == "Запустить задание с данного аккаунта":
+        # This custom menu is not exposed consistently to UIA. Its stable
+        # order is: Запустить, Запустить только, Запустить задание с данного
+        # аккаунта.
+        pyautogui.press("home")
+        pyautogui.press("down", presses=2, interval=0.1)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        return
     for popup in Desktop(backend="uia").windows(class_name="#32768"):
         for item in popup.descendants(control_type="MenuItem"):
             if item.window_text().strip() == title:
