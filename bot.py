@@ -1055,7 +1055,11 @@ async def my_expenses(message: Message):
 async def owner_report(message: Message):
     if message.from_user.id != OWNER_ID:
         return
-    employees = cloud_db.table("employees").select("telegram_id,full_name,username").execute().data
+    employees = [
+        employee
+        for employee in cloud_db.table("employees").select("telegram_id,full_name,username").execute().data
+        if int(employee["telegram_id"]) != OWNER_ID
+    ]
     purchases = cloud_db.table("purchases").select("employee_id,amount,quantity").eq("status", "completed").execute().data
     automation_orders = server_rest_request(
         "GET",
@@ -1063,30 +1067,24 @@ async def owner_report(message: Message):
         params={"select": "employee_id,ad_method,quantity", "limit": "1000"},
     ) or []
     totals = {}
-    counts = {}
     quantities = {}
-    method_orders = {}
     method_quantities = {}
     for purchase in purchases:
         employee_id = purchase["employee_id"]
         totals[employee_id] = totals.get(employee_id, 0) + float(purchase["amount"])
-        counts[employee_id] = counts.get(employee_id, 0) + 1
         quantities[employee_id] = quantities.get(employee_id, 0) + int(purchase.get("quantity") or 1)
     for order in automation_orders:
         method = order.get("ad_method")
         if method not in {"1.0", "2.0"}:
             continue
         employee_id = order["employee_id"]
-        method_orders.setdefault(employee_id, {"1.0": 0, "2.0": 0})[method] += 1
         method_quantities.setdefault(employee_id, {"1.0": 0, "2.0": 0})[method] += int(order.get("quantity") or 0)
     rows = [
         (
             e["full_name"],
             e.get("username"),
             totals.get(e["telegram_id"], 0),
-            counts.get(e["telegram_id"], 0),
             quantities.get(e["telegram_id"], 0),
-            method_orders.get(e["telegram_id"], {"1.0": 0, "2.0": 0}),
             method_quantities.get(e["telegram_id"], {"1.0": 0, "2.0": 0}),
         )
         for e in employees
@@ -1096,40 +1094,32 @@ async def owner_report(message: Message):
         await message.answer("Сотрудников пока нет.")
         return
     total = sum(row[2] for row in rows)
-    total_purchases = sum(row[3] for row in rows)
-    total_quantity = sum(row[4] for row in rows)
+    total_quantity = sum(row[3] for row in rows)
+    total_method_quantities = {"1.0": 0, "2.0": 0}
+    employee_blocks = []
+    for name, username, amount, quantity, employee_method_quantities in rows:
+        label = f"@{username}" if username else name
+        for method in ("1.0", "2.0"):
+            total_method_quantities[method] += employee_method_quantities[method]
+        employee_blocks.append(
+            f"👤 {label}\n"
+            f"💰 {amount:.2f} USDT  |  📦 {quantity} шт.\n"
+            f"1.0: {employee_method_quantities['1.0']} шт.  |  "
+            f"2.0: {employee_method_quantities['2.0']} шт."
+        )
+
     text = [
         "📊 ОТЧЁТ ПО СОТРУДНИКАМ",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"💰 Общий расход: {total:.2f} USDT",
-        f"🛒 Всего покупок: {total_purchases}",
-        f"📦 Всего единиц: {total_quantity} шт.",
+        f"💰 Расход: {total:.2f} USDT  |  📦 Всего: {total_quantity} шт.",
         "",
-        "👥 ПОКУПАТЕЛИ",
+        *employee_blocks,
         "",
+        "📈 ИТОГО ПО МЕТОДАМ",
+        f"1.0: {total_method_quantities['1.0']} шт.",
+        f"2.0: {total_method_quantities['2.0']} шт.",
     ]
-    total_method_orders = {"1.0": 0, "2.0": 0}
-    total_method_quantities = {"1.0": 0, "2.0": 0}
-    for name, username, amount, count, quantity, employee_method_orders, employee_method_quantities in rows:
-        label = f"@{username}" if username else name
-        for method in ("1.0", "2.0"):
-            total_method_orders[method] += employee_method_orders[method]
-            total_method_quantities[method] += employee_method_quantities[method]
-        text.append(
-            f"👤 {label}\n"
-            f"   💳 Расход: {amount:.2f} USDT\n"
-            f"   🛒 Покупок: {count}  |  📦 Количество: {quantity} шт.\n"
-            f"   1.0 — {employee_method_orders['1.0']} пок. / {employee_method_quantities['1.0']} шт.\n"
-            f"   2.0 — {employee_method_orders['2.0']} пок. / {employee_method_quantities['2.0']} шт.\n"
-            "────────────────────"
-        )
-    text.append(
-        "\n📈 ИТОГО ПО МЕТОДАМ РЕКЛАМЫ\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔹 1.0 — {total_method_orders['1.0']} покупок / {total_method_quantities['1.0']} шт.\n"
-        f"🔹 2.0 — {total_method_orders['2.0']} покупок / {total_method_quantities['2.0']} шт."
-    )
-    await message.answer("\n".join(text))
+    await message.answer("\n\n".join(text))
 
 async def main():
     logging.basicConfig(level=logging.INFO)
