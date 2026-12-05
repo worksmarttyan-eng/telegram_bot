@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import logging
 import os
@@ -380,45 +381,103 @@ def import_file(window, path: Path, manual_file: bool = False):
             raise RuntimeError("Диалог выбора файла не закрыт после ручного выбора")
     else:
         # The queue file is stored under automation_inbox\<order-id>, while
-        # the native dialog usually opens in the package folder. Always pass
-        # an absolute path; a relative path can be interpreted as a folder
-        # name by VKAccountsManager instead of as the file to open.
+        # the native dialog can open in any previously used folder. Always
+        # set the complete absolute path in the filename control. Do not type
+        # the path key-by-key: on a Russian keyboard layout, ':' and '\\' can
+        # be translated into unrelated characters and Windows then reports
+        # "Недопустимое имя файла".
         target = str(path.resolve())
+
+        def matches_target(value) -> bool:
+            if value is None:
+                return False
+            value = str(value).strip().strip('"')
+            return os.path.normcase(value) == os.path.normcase(target)
+
+        def set_edit_text_exact(wrapper) -> bool:
+            try:
+                wrapper.set_edit_text(target)
+            except Exception:
+                return False
+            for getter_name in ("window_text", "get_value"):
+                try:
+                    value = getattr(wrapper, getter_name)()
+                except Exception:
+                    continue
+                if matches_target(value):
+                    return True
+            # Some UIA providers do not expose the updated value back to the
+            # caller. set_edit_text still sends WM_SETTEXT to the native edit,
+            # so treat a successful call as valid when no readable value is
+            # available.
+            return True
+
+        def set_native_edit_text(dialog_handle: int) -> bool:
+            """Set a native file-dialog Edit control without keyboard input."""
+            if sys.platform != "win32" or not dialog_handle:
+                return False
+            try:
+                user32 = ctypes.windll.user32
+                edit_handles = []
+                enum_proc_type = ctypes.WINFUNCTYPE(
+                    ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p
+                )
+
+                @enum_proc_type
+                def enum_child(hwnd, _lparam):
+                    name = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, name, len(name))
+                    if name.value.casefold() in {
+                        "edit",
+                        "richedit20w",
+                        "richedit50w",
+                    }:
+                        edit_handles.append(hwnd)
+                    return True
+
+                user32.EnumChildWindows(dialog_handle, enum_child, 0)
+                for hwnd in edit_handles:
+                    user32.SendMessageW(hwnd, 0x000C, 0, ctypes.c_wchar_p(target))  # WM_SETTEXT
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    value = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, value, length + 1)
+                    if matches_target(value.value):
+                        return True
+            except Exception:
+                logging.debug("Не удалось заполнить native Edit через Win32", exc_info=True)
+            return False
+
+        edit_wrappers = []
+        for _backend, candidate in dialog_candidates:
+            try:
+                edit_wrappers.extend(candidate.descendants(control_type="Edit"))
+            except Exception:
+                continue
+        # Prefer the bottom-most field, which is the filename field, but try
+        # every exposed Edit because some dialog builds return a different
+        # ordering of child controls.
         try:
-            edits = dialog.descendants(control_type="Edit")
+            edit_wrappers.sort(key=lambda edit: edit.rectangle().bottom, reverse=True)
         except Exception:
-            edits = []
-        if edits:
-            # The bottom-most Edit is the native filename field. This direct
-            # type_keys sequence was the reliable path in the working build;
-            # it also avoids PowerShell clipboard/keyboard-layout problems.
-            filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-            try:
-                filename_edit.set_edit_text(target)
-            except Exception:
-                pass
-            # Some UIA providers report success from set_edit_text without
-            # changing the native field. Always follow it with the known
-            # working keyboard route so the field is visibly populated.
-            filename_edit.click_input()
-            pyautogui.hotkey("ctrl", "a")
-            try:
-                filename_edit.type_keys(target, with_spaces=True)
-            except Exception:
-                pyautogui.write(target, interval=0.01)
-        else:
-            # Native dialogs in some builds expose no Edit control through
-            # UIA. Alt+N focuses the filename field without touching the file
-            # list, then the full path is pasted and submitted.
-            pyautogui.hotkey("alt", "n")
-            pyautogui.hotkey("ctrl", "a")
-            try:
-                pyautogui.write(target, interval=0.01)
-            except Exception:
-                pyperclip.copy(target)
-                pyautogui.hotkey("ctrl", "v")
+            pass
+        path_set = False
+        for filename_edit in edit_wrappers:
+            if set_edit_text_exact(filename_edit):
+                path_set = True
+                break
+        if not path_set:
+            for _backend, candidate in dialog_candidates:
+                try:
+                    handle = int(candidate.handle)
+                except Exception:
+                    continue
+                if set_native_edit_text(handle):
+                    path_set = True
+                    break
+        if not path_set:
+            raise RuntimeError("Не удалось точно заполнить поле имени файла")
         time.sleep(0.3)
-        logging.info("Импорт: путь файла введён: %s", path.name)
+        logging.info("Импорт: полный путь файла установлен: %s", path)
         if not click_open_button():
             pyautogui.press("enter")
         time.sleep(2)
