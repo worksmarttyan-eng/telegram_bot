@@ -267,9 +267,57 @@ def account_list(window):
     return lists[0]
 
 
+def blue_selected_row_point(window):
+    """Return a point inside the first visibly blue selected table row."""
+    rows = account_list(window)
+    rect = rows.rectangle()
+    image = pyautogui.screenshot()
+    width = max(1, rect.right - rect.left)
+    step_x = max(2, width // 250)
+    bands = []
+    active_start = None
+    for y in range(rect.top, rect.bottom):
+        blue = 0
+        for x in range(rect.left + 3, rect.right - 3, step_x):
+            r, g, b = image.getpixel((x, y))[:3]
+            if b - r >= 22 and g - r >= 8 and b - g >= 12:
+                blue += 1
+        is_blue_row = blue >= max(8, int(width / step_x * 0.25))
+        if is_blue_row and active_start is None:
+            active_start = y
+        elif not is_blue_row and active_start is not None:
+            if y - active_start >= 8:
+                bands.append((active_start, y - 1))
+            active_start = None
+    if active_start is not None and rect.bottom - active_start >= 8:
+        bands.append((active_start, rect.bottom - 1))
+    if not bands:
+        return None
+    top, bottom = bands[0]
+    return (rect.left + max(12, width // 2), (top + bottom) // 2)
+
+
 def context_action(window, list_control, title: str):
-    list_control.click_input()
-    list_control.right_click_input()
+    preserve_selection = title in {
+        "Скопировать аккаунты в буфер обмена",
+        "Запустить задание с данного аккаунта",
+    }
+    if preserve_selection:
+        point = blue_selected_row_point(window)
+        if point is not None:
+            pyautogui.rightClick(*point)
+        else:
+            selected = []
+            try:
+                selected = [item for item in list_control.descendants() if item.is_selected()]
+            except Exception:
+                pass
+            if not selected:
+                raise RuntimeError("Не найдены синие выделенные аккаунты")
+            selected[0].right_click_input()
+    else:
+        list_control.click_input()
+        list_control.right_click_input()
     time.sleep(0.5)
     if title == "Скопировать аккаунты в буфер обмена":
         # The custom popup is not exposed consistently to UIA. Its visible
@@ -297,10 +345,28 @@ def context_action(window, list_control, title: str):
     raise RuntimeError(f"Пункт контекстного меню не найден: {title}")
 
 
-def run_task_and_copy_result(window, max_wait_seconds: int = 900) -> str:
+def source_record_count(path: Path) -> int:
+    try:
+        return sum(1 for line in path.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip())
+    except OSError:
+        return 1
+
+
+def select_last_rows(window, count: int):
+    if count < 1:
+        raise RuntimeError("В исходном файле не найдены строки аккаунтов")
     rows = account_list(window)
     rows.click_input()
-    pyautogui.hotkey("ctrl", "a")
+    pyautogui.press("end")
+    if count > 1:
+        pyautogui.keyDown("shift")
+        pyautogui.press("up", presses=count - 1, interval=0.05)
+        pyautogui.keyUp("shift")
+
+
+def run_task_and_copy_result(window, selected_count: int, max_wait_seconds: int = 900) -> str:
+    rows = account_list(window)
+    select_last_rows(window, selected_count)
     context_action(window, rows, "Запустить задание с данного аккаунта")
     deadline = time.time() + max_wait_seconds
     while time.time() < deadline:
@@ -314,26 +380,16 @@ def run_task_and_copy_result(window, max_wait_seconds: int = 900) -> str:
             break
     else:
         raise RuntimeError("VKAccountsManager не сообщил о завершении задания")
+    select_last_rows(window, selected_count)
     return copy_result(window)
 
 
 def copy_result(window) -> str:
     rows = account_list(window)
-    # Preserve the selection made by VKAccountsManager.  Ctrl+A here would
-    # replace it with every account in the table.  Right-click a selected row
-    # directly; Windows keeps the multi-selection for the context action.
-    selected = []
-    try:
-        selected = [item for item in rows.descendants() if item.is_selected()]
-    except Exception:
-        pass
-    target = selected[0] if selected else rows
-    target.right_click_input()
-    time.sleep(0.5)
-    pyautogui.press("home")
-    pyautogui.press("down", presses=4, interval=0.1)
-    pyautogui.press("enter")
-    time.sleep(0.8)
+    # Never use Ctrl+A: it would replace the intended selection with the
+    # entire table.  context_action right-clicks a visibly blue row and keeps
+    # the existing multi-selection intact.
+    context_action(window, rows, "Скопировать аккаунты в буфер обмена")
     result = pyperclip.paste()
     if not result.strip():
         raise RuntimeError("VKAccountsManager скопировал пустой результат")
@@ -405,7 +461,8 @@ def process_one(client: QueueClient, order: dict, inbox: Path, run_task: bool, t
             })
             notify(telegram_token, employee_id, "Файл загружен в VKAccountsManager и ожидает запуска тестовой обработки.")
             return
-        result_text = run_task_and_copy_result(window)
+        selected_count = sum(source_record_count(path) for path in paths)
+        result_text = run_task_and_copy_result(window, selected_count)
         result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
         result_path.write_text(result_text, encoding="utf-8")
         send_document(telegram_token, employee_id, result_path)
@@ -437,7 +494,8 @@ def collect_result(client: QueueClient, order: dict, inbox: Path, telegram_token
         if not binding:
             raise RuntimeError(f"Не найдена активная задача для {employee_id}/{order['ad_method']}")
         window = main_window()
-        select_task(window, binding["task_name"])
+        # Do not switch task tabs here: that click can clear the user's blue
+        # selection. The operator has already selected the result rows.
         result_text = copy_result(window)
         result_path = inbox / str(order_id) / f"processed_{order_id}.txt"
         result_path.parent.mkdir(parents=True, exist_ok=True)
