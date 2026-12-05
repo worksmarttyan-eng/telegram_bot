@@ -786,39 +786,64 @@ def copy_imported_accounts(window, selected_count: int) -> str:
     return result
 
 
-def delete_red_rows(window) -> int:
-    """Delete every visibly red table row after the result is copied."""
+def delete_red_rows(window, max_passes: int = 30) -> int:
+    """Delete only visibly red rows from the currently selected task.
+
+    The screenshot is restricted to the account list, not the whole manager
+    window. This prevents red controls or rows from another UI area from
+    being interpreted as accounts belonging to the current task.
+    """
     window.set_focus()
-    time.sleep(0.4)
-    rect = window.rectangle()
-    screenshot = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom))
-    groups = detect_red_rows(screenshot, max(80, int(screenshot.width * 0.12)))
-    if not groups:
-        logging.info("Красных строк не найдено")
-        return 0
+    time.sleep(0.25)
+    deleted_total = 0
+    for _ in range(max_passes):
+        rows = account_list(window)
+        rect = rows.rectangle()
+        screenshot = ImageGrab.grab(
+            bbox=(rect.left, rect.top, rect.right, rect.bottom)
+        )
+        groups = detect_red_rows(
+            screenshot,
+            max(80, int(screenshot.width * 0.12)),
+        )
+        if not groups:
+            if deleted_total == 0:
+                logging.info("В текущем задании красных строк не найдено")
+            else:
+                logging.info("Всего удалено красных строк: %s", deleted_total)
+            return deleted_total
 
-    click_x = rect.left + 40
-    points = [(click_x, rect.top + (start + end) // 2) for start, end in groups]
-    pyautogui.click(*points[0])
-    time.sleep(0.2)
-    pyautogui.keyDown("ctrl")
-    try:
-        for point in points[1:]:
-            pyautogui.click(*point)
-            time.sleep(0.1)
-    finally:
-        pyautogui.keyUp("ctrl")
+        # Click in the first visible column of the account list, not in the
+        # manager window coordinate space outside the current task table.
+        click_x = rect.left + min(40, max(8, rect.right - rect.left - 8))
+        points = [
+            (click_x, rect.top + (start + end) // 2)
+            for start, end in groups
+        ]
+        pyautogui.click(*points[0])
+        time.sleep(0.15)
+        pyautogui.keyDown("ctrl")
+        try:
+            for point in points[1:]:
+                pyautogui.click(*point)
+                time.sleep(0.08)
+        finally:
+            pyautogui.keyUp("ctrl")
 
-    # Delete the whole selected group with one context-menu action.
-    pyautogui.rightClick(*points[-1])
-    time.sleep(0.4)
-    pyautogui.press("delete")
-    time.sleep(0.6)
-    # VKAccountsManager focuses the affirmative button in its confirmation.
-    pyautogui.press("enter")
-    time.sleep(1.0)
-    logging.info("Удалено красных строк: %s", len(points))
-    return len(points)
+        # Delete the selected red rows as one group. The confirmation dialog
+        # is accepted only after the rows were selected from the current list.
+        pyautogui.rightClick(*points[-1])
+        time.sleep(0.3)
+        pyautogui.press("delete")
+        time.sleep(0.5)
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        deleted_total += len(points)
+
+    raise RuntimeError(
+        f"Не удалось завершить удаление красных строк в текущем задании: "
+        f"удалено {deleted_total}, превышено число проходов"
+    )
 
 
 def copy_result(window, expected_count: int | None = None) -> str:
@@ -918,6 +943,10 @@ def process_one(
                 raise RuntimeError(f"Локальный файл не найден: {path}")
         window = main_window()
         select_task(window, binding["task_name"])
+        # Clean the selected employee task before importing the new order.
+        # The cleanup is limited to rows detected as red inside this task's
+        # account list; working rows and other tasks are not touched.
+        delete_red_rows(window)
         for path in paths:
             import_file(window, path, manual_file=manual_file)
         selected_count = sum(source_record_count(path) for path in paths)
