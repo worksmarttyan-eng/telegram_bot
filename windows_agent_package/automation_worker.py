@@ -132,97 +132,76 @@ def select_task(window, task_name: str):
 
 
 def import_file(window, path: Path, manual_file: bool = False):
-    started = time.monotonic()
-    logging.info("Импорт: начинаю выбор файла %s", path.name)
     rows = account_list(window)
+    def row_count(control):
+        counts = [
+            len(control.descendants(control_type=control_type))
+            for control_type in ("ListItem", "DataItem", "TreeItem")
+        ]
+        try:
+            counts.append(len(control.children()))
+        except Exception:
+            pass
+        try:
+            counts.append(sum(1 for item in control.descendants() if item.window_text().strip()))
+        except Exception:
+            pass
+        return max(counts, default=0)
+
+    before_count = row_count(rows)
     rows.click_input()
     rows.right_click_input()
     time.sleep(0.5)
-    # This is the stable menu path confirmed for VKAccountsManager:
-    # Добавить аккаунты -> Из файла для VKTalker-VKAccountsManager.
+    # Stable VKAccountsManager path: Add accounts -> VKTalker file.
     pyautogui.press("home")
     pyautogui.press("right")
     pyautogui.press("down", presses=2, interval=0.1)
     pyautogui.press("enter")
     time.sleep(0.8)
-    logging.info("Импорт: меню выбора файла открыто (%.1f с)", time.monotonic() - started)
-
-    # Do not use the last non-VK window: a Windows Explorer context menu can
-    # appear there and receive the next click. Bind to the actual native file
-    # dialog title instead.
-    dialog = None
-    deadline = time.time() + 5
-    while time.time() < deadline and dialog is None:
-        for backend in ("uia", "win32"):
-            try:
-                candidates = Desktop(backend=backend).windows()
-                for candidate in candidates:
-                    title = candidate.window_text().strip()
-                    class_name = getattr(candidate.element_info, "class_name", "")
-                    if (
-                        "Выберите файл" in title
-                        or "Choose File" in title
-                        or class_name == "#32770"
-                    ) and "VKAccountsManager" not in title:
-                        dialog = candidate
-                        break
-                if dialog is not None:
-                    break
-            except Exception:
-                continue
-        if dialog is None:
-            time.sleep(0.25)
+    dialogs = [
+        w for w in Desktop(backend="uia").windows()
+        if w.window_text() and "VKAccountsManager" not in w.window_text()
+    ]
+    dialog = dialogs[-1] if dialogs else None
     if dialog is None:
         raise RuntimeError("Диалог выбора файла не найден")
     dialog.set_focus()
     if manual_file:
         logging.info("Импорт: выберите %s вручную и нажмите «Открыть»", path.name)
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            still_open = False
-            for backend in ("uia", "win32"):
-                try:
-                    if Desktop(backend=backend).windows(title_re=r".*(Выберите файл|Choose File).*"):
-                        still_open = True
-                        break
-                except Exception:
-                    continue
-            if not still_open:
-                break
-            time.sleep(0.5)
-        else:
-            raise RuntimeError("Ожидание ручного выбора файла истекло")
         time.sleep(1)
-        logging.info("Импорт: ручной выбор файла завершён (%.1f с)", time.monotonic() - started)
         return
-    edits = dialog.descendants(class_name="Edit")
-    if not edits:
-        edits = dialog.descendants(control_type="Edit")
-    if not edits:
-        raise RuntimeError("Поле имени файла в диалоге не найдено")
 
-    # The bottom-most Edit is the native File name field; the other Edit is
-    # normally the Search box. Use the Windows control API directly so the
-    # remote keyboard layout and clipboard cannot corrupt the path.
-    filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
-    filename_edit.set_edit_text(str(path))
-    try:
-        actual = filename_edit.window_text().strip()
-    except Exception:
-        actual = ""
-    if actual and actual != str(path):
-        raise RuntimeError(f"Поле имени файла заполнено неверно: {actual}")
-
-    open_button = None
-    for button in dialog.descendants():
-        if button.window_text().strip().lower() in {"открыть", "open"}:
-            open_button = button
-            break
-    if open_button is None:
-        raise RuntimeError("Кнопка «Открыть» в диалоге не найдена")
-    open_button.click_input()
-    time.sleep(1)
-    logging.info("Импорт: файл передан VKAccountsManager (%.1f с)", time.monotonic() - started)
+    edits = dialog.descendants(control_type="Edit")
+    if edits:
+        filename_edit = max(edits, key=lambda edit: edit.rectangle().bottom)
+        filename_edit.click_input()
+        filename_edit.type_keys("^a")
+        filename_edit.type_keys(str(path), with_spaces=True)
+    else:
+        pyautogui.hotkey("alt", "n")
+        pyperclip.copy(str(path))
+        pyautogui.hotkey("ctrl", "a")
+        pyautogui.hotkey("ctrl", "v")
+    open_button = next(
+        (
+            button
+            for button in dialog.descendants(control_type="Button")
+            if button.window_text().strip().lower() in {"открыть", "open"}
+        ),
+        None,
+    )
+    if open_button is not None:
+        open_button.click_input()
+    else:
+        pyautogui.press("enter")
+    time.sleep(2)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        after_count = row_count(account_list(window))
+        if after_count > before_count:
+            return
+        time.sleep(0.5)
+    logging.warning("Импорт завершён, но UIA не подтвердил строки таблицы")
 
 
 def find_menu_item(title: str):
