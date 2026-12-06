@@ -24,6 +24,7 @@ from quota import PURCHASE_WEEK_TIMEZONE, WEEKLY_PURCHASE_LIMIT, current_week_st
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+OWNER_AUTOMATION_TASK_NAME = os.getenv("OWNER_AUTOMATION_TASK_NAME", "Тест Софт").strip() or "Тест Софт"
 DB_PATH = os.getenv("DATABASE_PATH", "bot.sqlite3")
 SHOP_API_URL = os.getenv("SHOP_API_URL", "http://46.224.165.101/api/shop/v1")
 SHOP_API_KEY = os.getenv("SHOP_API_KEY", "")
@@ -233,6 +234,56 @@ def create_automation_test_order(ad_method: str):
     if not data.get("success"):
         raise RuntimeError(data.get("message", "Тестовый заказ не добавлен в очередь"))
     return data["order"]
+
+
+def ensure_owner_automation_bindings():
+    """Keep the owner's VK Manager task binding ready for both ad methods."""
+    if not OWNER_ID or not SUPABASE_SERVER_KEY:
+        logging.warning("Привязка владельца пропущена: нет OWNER_ID или SUPABASE_SERVICE_KEY")
+        return
+
+    now = datetime.now(timezone.utc).isoformat()
+    binding_values = {
+        "employee_id": OWNER_ID,
+        "task_name": OWNER_AUTOMATION_TASK_NAME,
+        "task_key": OWNER_AUTOMATION_TASK_NAME,
+        "active": True,
+        "updated_at": now,
+    }
+    for ad_method in ("1.0", "2.0"):
+        rows = server_rest_request(
+            "GET",
+            "automation_task_bindings",
+            params={
+                "select": "id",
+                "employee_id": f"eq.{OWNER_ID}",
+                "ad_method": f"eq.{ad_method}",
+                "limit": "100",
+            },
+        )
+        current = rows if isinstance(rows, list) else []
+        if current:
+            for row in current:
+                if row.get("id"):
+                    server_rest_request(
+                        "PATCH",
+                        "automation_task_bindings",
+                        params={"id": f"eq.{row['id']}"},
+                        payload=binding_values,
+                    )
+        else:
+            server_rest_request(
+                "POST",
+                "automation_task_bindings",
+                payload={**binding_values, "ad_method": ad_method, "created_at": now},
+                extra_headers={"Prefer": "return=representation"},
+            )
+        logging.info(
+            "Привязка владельца готова: %s / %s -> %s",
+            OWNER_ID,
+            ad_method,
+            OWNER_AUTOMATION_TASK_NAME,
+        )
 
 
 def automation_snapshot():
@@ -1417,6 +1468,10 @@ async def owner_report_noop(callback: CallbackQuery):
 async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
+    try:
+        ensure_owner_automation_bindings()
+    except Exception:
+        logging.exception("Не удалось подготовить привязку владельца к VK Manager")
     bot = Bot(TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
