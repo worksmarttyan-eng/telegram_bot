@@ -255,7 +255,7 @@ def ensure_owner_automation_bindings():
             "GET",
             "automation_task_bindings",
             params={
-                "select": "id",
+                "select": "id,task_name,task_key,active",
                 "employee_id": f"eq.{OWNER_ID}",
                 "ad_method": f"eq.{ad_method}",
                 "limit": "100",
@@ -264,6 +264,19 @@ def ensure_owner_automation_bindings():
         current = rows if isinstance(rows, list) else []
         if current:
             for row in current:
+                already_correct = (
+                    row.get("task_name") == OWNER_AUTOMATION_TASK_NAME
+                    and row.get("task_key") in {None, "", OWNER_AUTOMATION_TASK_NAME}
+                    and row.get("active") is True
+                )
+                if already_correct:
+                    logging.info(
+                        "Привязка владельца уже актуальна: %s / %s -> %s",
+                        OWNER_ID,
+                        ad_method,
+                        OWNER_AUTOMATION_TASK_NAME,
+                    )
+                    continue
                 if row.get("id"):
                     server_rest_request(
                         "PATCH",
