@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import aiosqlite
 import aiohttp
+from aiogram.exceptions import TelegramBadRequest
 import requests
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
@@ -1104,6 +1105,12 @@ async def automation_menu_action(callback: CallbackQuery):
         )
         await callback.message.edit_text(automation_snapshot_text(snapshot, section), reply_markup=automation_keyboard())
         await callback.answer("Обновлено")
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            await callback.answer("Состояние уже актуально")
+        else:
+            logging.exception("Ошибка Telegram при обновлении меню автоматизации")
+            await callback.answer("Не удалось обновить меню.", show_alert=True)
     except Exception as exc:
         logging.exception("Ошибка меню автоматизации")
         await callback.answer(str(exc)[:180], show_alert=True)
