@@ -729,7 +729,8 @@ async def deliver_automation_results(bot: Bot):
                     )
         except Exception:
             logging.exception("Ошибка цикла доставки результатов автоматизации")
-        await asyncio.sleep(15)
+        # Check for completed worker results frequently so delivery is prompt.
+        await asyncio.sleep(5)
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
