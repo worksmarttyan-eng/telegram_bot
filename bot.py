@@ -39,7 +39,9 @@ AUTOMATION_TEST_ACCOUNT_LINE = os.getenv(
 ).strip()
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Не заданы SUPABASE_URL и SUPABASE_KEY")
-cloud_db = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Direct table reads/writes (for example employee registration) require the
+# server key. RPC calls remain protected by their own owner checks.
+cloud_db = create_client(SUPABASE_URL, SUPABASE_SERVER_KEY)
 
 if not TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN")
