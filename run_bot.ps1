@@ -11,6 +11,16 @@ if (-not $python) {
 }
 
 $logPath = Join-Path $PSScriptRoot "bot_scheduled.log"
-& $python (Join-Path $PSScriptRoot "bot.py") 1>> $logPath 2>&1
-$exitCode = $LASTEXITCODE
-exit $exitCode
+$stdoutPath = Join-Path $PSScriptRoot "bot_scheduled_stdout.log"
+$botPath = Join-Path $PSScriptRoot "bot.py"
+
+$process = Start-Process `
+    -FilePath $python `
+    -ArgumentList @("`"$botPath`"") `
+    -WorkingDirectory $PSScriptRoot `
+    -RedirectStandardOutput $stdoutPath `
+    -RedirectStandardError $logPath `
+    -PassThru
+
+$process.WaitForExit()
+exit $process.ExitCode
