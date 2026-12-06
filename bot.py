@@ -240,6 +240,29 @@ def automation_snapshot():
     data = result.data or {}
     if not data.get("success"):
         raise RuntimeError(data.get("message", "Не удалось получить состояние автоматизации"))
+
+    # Some older versions of automation_admin_snapshot do not include
+    # red_item_deletion_mode. Read it directly so the owner sees the real
+    # worker setting in the Telegram status screen.
+    settings = data.get("settings") or {}
+    red_mode = settings.get("red_item_deletion_mode")
+    if red_mode not in {"automatic", "confirm"}:
+        try:
+            rows = server_rest_request(
+                "GET",
+                "automation_settings",
+                params={
+                    "select": "red_item_deletion_mode",
+                    "id": "eq.true",
+                    "limit": "1",
+                },
+            )
+            if rows and isinstance(rows[0], dict):
+                red_mode = rows[0].get("red_item_deletion_mode")
+        except Exception:
+            logging.warning("Не удалось получить режим удаления красных строк", exc_info=True)
+    settings["red_item_deletion_mode"] = red_mode
+    data["settings"] = settings
     return data
 
 
@@ -1026,6 +1049,14 @@ def automation_test_keyboard():
     ])
 
 
+def red_item_deletion_mode_label(mode) -> str:
+    if mode == "automatic":
+        return "automatic — удалять автоматически"
+    if mode == "confirm":
+        return "confirm — ждать подтверждение"
+    return "не получен из базы — безопасный режим confirm"
+
+
 def automation_snapshot_text(snapshot: dict, section: str = "status") -> str:
     settings = snapshot.get("settings") or {}
     if section == "bindings":
@@ -1068,7 +1099,7 @@ def automation_snapshot_text(snapshot: dict, section: str = "status") -> str:
         f"• Включена: {'да' if settings.get('enabled') else 'нет'}\n"
         f"• Расписание: {settings.get('processing_start')}–{settings.get('processing_end')} "
         f"({settings.get('timezone', 'Europe/Kyiv')})\n"
-        f"• Удаление красных строк: {settings.get('red_item_deletion_mode')}\n"
+        f"• Удаление красных строк: {red_item_deletion_mode_label(settings.get('red_item_deletion_mode'))}\n"
         f"• Заказов вне финального состояния: {len(queue)}\n"
         f"• Windows-агент: {agent_text}"
     )
