@@ -750,6 +750,18 @@ async def purchase_position_button(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
+@router.message(F.text == "Автоматизация")
+async def automation_menu(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
+    try:
+        snapshot = automation_snapshot()
+        await message.answer(automation_snapshot_text(snapshot), reply_markup=automation_keyboard())
+    except Exception as exc:
+        logging.exception("Не удалось открыть меню автоматизации")
+        await message.answer(f"Не удалось получить состояние автоматизации: {exc}")
+
+
 @router.message(PurchaseForm.position)
 async def purchase_position(message: Message, state: FSMContext):
     await message.answer("Пожалуйста, выберите товар кнопкой выше.")
@@ -1058,18 +1070,6 @@ def automation_snapshot_text(snapshot: dict, section: str = "status") -> str:
         f"• Заказов вне финального состояния: {len(queue)}\n"
         f"• Windows-агент: {agent_text}"
     )
-
-
-@router.message(F.text == "Автоматизация")
-async def automation_menu(message: Message):
-    if message.from_user.id != OWNER_ID:
-        return
-    try:
-        snapshot = automation_snapshot()
-        await message.answer(automation_snapshot_text(snapshot), reply_markup=automation_keyboard())
-    except Exception as exc:
-        logging.exception("Не удалось открыть меню автоматизации")
-        await message.answer(f"Не удалось получить состояние автоматизации: {exc}")
 
 
 @router.callback_query(F.data.startswith("automation:"))
