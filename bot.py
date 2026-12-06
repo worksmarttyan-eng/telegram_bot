@@ -4,6 +4,7 @@ import logging
 import os
 import uuid
 import json
+from pathlib import Path
 from typing import Optional
 from datetime import datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -21,7 +22,7 @@ from dotenv import load_dotenv
 from supabase import create_client
 from quota import PURCHASE_WEEK_TIMEZONE, WEEKLY_PURCHASE_LIMIT, current_week_start
 
-load_dotenv()
+load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 OWNER_AUTOMATION_TASK_NAME = os.getenv("OWNER_AUTOMATION_TASK_NAME", "Тест Софт").strip() or "Тест Софт"
