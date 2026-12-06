@@ -263,27 +263,15 @@ def ensure_owner_automation_bindings():
         )
         current = rows if isinstance(rows, list) else []
         if current:
-            for row in current:
-                already_correct = (
-                    row.get("task_name") == OWNER_AUTOMATION_TASK_NAME
-                    and row.get("task_key") in {None, "", OWNER_AUTOMATION_TASK_NAME}
-                    and row.get("active") is True
-                )
-                if already_correct:
-                    logging.info(
-                        "Привязка владельца уже актуальна: %s / %s -> %s",
-                        OWNER_ID,
-                        ad_method,
-                        OWNER_AUTOMATION_TASK_NAME,
-                    )
-                    continue
-                if row.get("id"):
-                    server_rest_request(
-                        "PATCH",
-                        "automation_task_bindings",
-                        params={"id": f"eq.{row['id']}"},
-                        payload=binding_values,
-                    )
+            # The binding is managed in Supabase SQL. Do not PATCH an existing
+            # row from the bot: installations using a publishable key may read
+            # it but are correctly forbidden to update it.
+            logging.info(
+                "Привязка владельца уже существует: %s / %s; запись не изменяю",
+                OWNER_ID,
+                ad_method,
+            )
+            continue
         else:
             server_rest_request(
                 "POST",
