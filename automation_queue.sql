@@ -164,7 +164,23 @@ alter table public.automation_orders
     add column if not exists result_filename text,
     add column if not exists result_content_base64 text,
     add column if not exists delivery_error text,
+    add column if not exists delivery_started_at timestamptz,
     add column if not exists admin_notified_at timestamptz;
+
+-- A previous worker version could leave a delivery claim behind after a
+-- restart.  Repair only impossible/old claims; never mark a result as sent.
+update public.automation_orders
+set delivery_status = 'not_sent',
+    delivery_started_at = null,
+    delivery_error = coalesce(delivery_error, 'Состояние доставки восстановлено после перезапуска бота'),
+    admin_notified_at = null
+where delivery_status = 'sending'
+  and processing_status <> 'waiting_delivery';
+
+update public.automation_orders
+set delivery_started_at = coalesce(delivery_started_at, started_at, created_at)
+where delivery_status = 'sending'
+  and delivery_started_at is null;
 
 alter table public.automation_orders
     drop constraint if exists automation_orders_processing_status_check;
@@ -262,8 +278,12 @@ begin
                            from (select id, employee_id, ad_method, quantity, processing_status,
                                         delivery_status, attempts, error_message, created_at
                                  from automation_orders
-                                 where processing_status <> 'completed'
-                                    or delivery_status <> 'sent'
+                                 where processing_status in (
+                                           'paid', 'waiting_schedule', 'waiting_time',
+                                           'waiting_mapping', 'waiting_program', 'waiting_app',
+                                           'waiting_binding', 'processing', 'waiting_delivery', 'error'
+                                       )
+                                    or delivery_status in ('not_sent', 'sending', 'error')
                                  order by created_at asc limit 100) q), '[]'::jsonb),
         'bindings', coalesce((select jsonb_agg(to_jsonb(b) order by b.employee_id, b.ad_method)
                               from (select employee_id, ad_method, task_name, task_key, active, updated_at

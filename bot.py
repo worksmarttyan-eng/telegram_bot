@@ -5,7 +5,7 @@ import os
 import uuid
 import json
 from typing import Optional
-from datetime import datetime, time as dt_time, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import aiosqlite
@@ -389,6 +389,45 @@ async def deliver_automation_results(bot: Bot):
     logging.info("Automation delivery loop started")
     while True:
         try:
+            # A claim is only temporary.  After a bot restart, an old
+            # `sending` row must become retryable again; otherwise it is
+            # invisible to the delivery query forever.
+            sending_rows = server_rest_request(
+                "GET",
+                "automation_orders",
+                params={
+                    "select": "id,processing_status,delivery_started_at",
+                    "delivery_status": "eq.sending",
+                    "order": "created_at.asc",
+                    "limit": "100",
+                },
+            ) or []
+            now = datetime.now(timezone.utc)
+            for sending in sending_rows:
+                started_at = sending.get("delivery_started_at")
+                try:
+                    started_at = datetime.fromisoformat(str(started_at).replace("Z", "+00:00")) if started_at else None
+                    if started_at and started_at.tzinfo is None:
+                        started_at = started_at.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    started_at = None
+                invalid_state = sending.get("processing_status") != "waiting_delivery"
+                stale_claim = not started_at or now - started_at.astimezone(timezone.utc) > timedelta(minutes=10)
+                if not (invalid_state or stale_claim):
+                    continue
+                server_rest_request(
+                    "PATCH",
+                    "automation_orders",
+                    params={"id": f"eq.{sending['id']}", "delivery_status": "eq.sending"},
+                    payload={
+                        "delivery_status": "not_sent",
+                        "delivery_started_at": None,
+                        "delivery_error": "Состояние доставки восстановлено после перезапуска или тайм-аута",
+                        "admin_notified_at": None,
+                    },
+                )
+                logging.warning("Восстановлено зависшее состояние доставки: %s", sending["id"])
+
             rows = server_rest_request(
                 "GET",
                 "automation_orders",
@@ -411,7 +450,10 @@ async def deliver_automation_results(bot: Bot):
                         "processing_status": "eq.waiting_delivery",
                         "delivery_status": "in.(not_sent,error)",
                     },
-                    payload={"delivery_status": "sending"},
+                    payload={
+                        "delivery_status": "sending",
+                        "delivery_started_at": datetime.now(timezone.utc).isoformat(),
+                    },
                     extra_headers={"Prefer": "return=representation"},
                 ) or []
                 if not claimed:
@@ -456,6 +498,7 @@ async def deliver_automation_results(bot: Bot):
                         "processing_status": final_status,
                         "delivery_status": "sent",
                         "delivered_at": datetime.now(timezone.utc).isoformat(),
+                        "delivery_started_at": None,
                         "delivery_error": None,
                         # Remove the result payload after Telegram accepted it.
                         "result_content_base64": None,
@@ -484,7 +527,12 @@ async def deliver_automation_results(bot: Bot):
                         "PATCH",
                         "automation_orders",
                         params={"id": f"eq.{order_id}"},
-                        payload={"delivery_status": "error", "delivery_error": str(exc)[:1000]},
+                        payload={
+                            "delivery_status": "error",
+                            "delivery_started_at": None,
+                            "delivery_error": str(exc)[:1000],
+                            "admin_notified_at": None,
+                        },
                     )
                     if OWNER_ID and not order.get("delivery_error"):
                         await bot.send_message(OWNER_ID, f"Не удалось отправить результат заказа {order_id}: {exc}")
