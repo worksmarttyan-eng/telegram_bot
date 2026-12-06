@@ -387,21 +387,52 @@ async def deliver_automation_results(bot: Bot):
         logging.error("SUPABASE_SERVICE_KEY не задан: доставка результатов автоматизации отключена")
         return
     logging.info("Automation delivery loop started")
+    delivery_tracking_supported = True
     while True:
         try:
             # A claim is only temporary.  After a bot restart, an old
             # `sending` row must become retryable again; otherwise it is
             # invisible to the delivery query forever.
-            sending_rows = server_rest_request(
-                "GET",
-                "automation_orders",
-                params={
-                    "select": "id,processing_status,delivery_started_at",
-                    "delivery_status": "eq.sending",
-                    "order": "created_at.asc",
-                    "limit": "100",
-                },
-            ) or []
+            if delivery_tracking_supported:
+                try:
+                    sending_rows = server_rest_request(
+                        "GET",
+                        "automation_orders",
+                        params={
+                            "select": "id,processing_status,delivery_started_at",
+                            "delivery_status": "eq.sending",
+                            "order": "created_at.asc",
+                            "limit": "100",
+                        },
+                    ) or []
+                except requests.HTTPError as exc:
+                    if "delivery_started_at" not in str(exc):
+                        raise
+                    delivery_tracking_supported = False
+                    logging.warning(
+                        "В базе ещё нет delivery_started_at; применяю безопасный режим восстановления до обновления SQL-схемы"
+                    )
+                    sending_rows = server_rest_request(
+                        "GET",
+                        "automation_orders",
+                        params={
+                            "select": "id,processing_status,delivery_status",
+                            "delivery_status": "eq.sending",
+                            "order": "created_at.asc",
+                            "limit": "100",
+                        },
+                    ) or []
+            else:
+                sending_rows = server_rest_request(
+                    "GET",
+                    "automation_orders",
+                    params={
+                        "select": "id,processing_status,delivery_status",
+                        "delivery_status": "eq.sending",
+                        "order": "created_at.asc",
+                        "limit": "100",
+                    },
+                ) or []
             now = datetime.now(timezone.utc)
             for sending in sending_rows:
                 started_at = sending.get("delivery_started_at")
@@ -412,19 +443,25 @@ async def deliver_automation_results(bot: Bot):
                 except ValueError:
                     started_at = None
                 invalid_state = sending.get("processing_status") != "waiting_delivery"
-                stale_claim = not started_at or now - started_at.astimezone(timezone.utc) > timedelta(minutes=10)
+                stale_claim = (
+                    not delivery_tracking_supported
+                    or not started_at
+                    or now - started_at.astimezone(timezone.utc) > timedelta(minutes=10)
+                )
                 if not (invalid_state or stale_claim):
                     continue
+                recovery_payload = {
+                    "delivery_status": "not_sent",
+                    "delivery_error": "Состояние доставки восстановлено после перезапуска или тайм-аута",
+                    "admin_notified_at": None,
+                }
+                if delivery_tracking_supported:
+                    recovery_payload["delivery_started_at"] = None
                 server_rest_request(
                     "PATCH",
                     "automation_orders",
                     params={"id": f"eq.{sending['id']}", "delivery_status": "eq.sending"},
-                    payload={
-                        "delivery_status": "not_sent",
-                        "delivery_started_at": None,
-                        "delivery_error": "Состояние доставки восстановлено после перезапуска или тайм-аута",
-                        "admin_notified_at": None,
-                    },
+                    payload=recovery_payload,
                 )
                 logging.warning("Восстановлено зависшее состояние доставки: %s", sending["id"])
 
@@ -442,20 +479,34 @@ async def deliver_automation_results(bot: Bot):
             logging.info("Automation delivery queue checked: %s order(s) ready", len(rows))
             for order in rows:
                 order_id = order["id"]
-                claimed = server_rest_request(
-                    "PATCH",
-                    "automation_orders",
-                    params={
-                        "id": f"eq.{order_id}",
-                        "processing_status": "eq.waiting_delivery",
-                        "delivery_status": "in.(not_sent,error)",
-                    },
-                    payload={
-                        "delivery_status": "sending",
-                        "delivery_started_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                    extra_headers={"Prefer": "return=representation"},
-                ) or []
+                claim_params = {
+                    "id": f"eq.{order_id}",
+                    "processing_status": "eq.waiting_delivery",
+                    "delivery_status": "in.(not_sent,error)",
+                }
+                claim_payload = {"delivery_status": "sending"}
+                if delivery_tracking_supported:
+                    claim_payload["delivery_started_at"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    claimed = server_rest_request(
+                        "PATCH",
+                        "automation_orders",
+                        params=claim_params,
+                        payload=claim_payload,
+                        extra_headers={"Prefer": "return=representation"},
+                    ) or []
+                except requests.HTTPError as exc:
+                    if "delivery_started_at" not in str(exc):
+                        raise
+                    delivery_tracking_supported = False
+                    claim_payload = {"delivery_status": "sending"}
+                    claimed = server_rest_request(
+                        "PATCH",
+                        "automation_orders",
+                        params=claim_params,
+                        payload=claim_payload,
+                        extra_headers={"Prefer": "return=representation"},
+                    ) or []
                 if not claimed:
                     logging.info("Automation delivery claim skipped: %s", order_id)
                     continue
@@ -498,13 +549,14 @@ async def deliver_automation_results(bot: Bot):
                         "processing_status": final_status,
                         "delivery_status": "sent",
                         "delivered_at": datetime.now(timezone.utc).isoformat(),
-                        "delivery_started_at": None,
                         "delivery_error": None,
                         # Remove the result payload after Telegram accepted it.
                         "result_content_base64": None,
                     }
                     if final_status == "completed":
                         delivery_update["completed_at"] = datetime.now(timezone.utc).isoformat()
+                    if delivery_tracking_supported:
+                        delivery_update["delivery_started_at"] = None
                     server_rest_request(
                         "PATCH", "automation_orders", params={"id": f"eq.{order_id}"}, payload=delivery_update
                     )
@@ -523,16 +575,18 @@ async def deliver_automation_results(bot: Bot):
                     logging.info("Automation delivery completed: %s", order_id)
                 except Exception as exc:
                     logging.exception("Ошибка доставки результата %s", order_id)
+                    delivery_error_update = {
+                        "delivery_status": "error",
+                        "delivery_error": str(exc)[:1000],
+                        "admin_notified_at": None,
+                    }
+                    if delivery_tracking_supported:
+                        delivery_error_update["delivery_started_at"] = None
                     server_rest_request(
                         "PATCH",
                         "automation_orders",
                         params={"id": f"eq.{order_id}"},
-                        payload={
-                            "delivery_status": "error",
-                            "delivery_started_at": None,
-                            "delivery_error": str(exc)[:1000],
-                            "admin_notified_at": None,
-                        },
+                        payload=delivery_error_update,
                     )
                     if OWNER_ID and not order.get("delivery_error"):
                         await bot.send_message(OWNER_ID, f"Не удалось отправить результат заказа {order_id}: {exc}")
