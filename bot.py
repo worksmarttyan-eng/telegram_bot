@@ -154,16 +154,53 @@ def reject_purchase_request(request_id: str):
     result = cloud_db.rpc("reject_purchase_request", {"p_request_id": request_id, "p_owner_id": OWNER_ID}).execute()
     return result.data or {}
 
+def find_automation_order_by_request(purchase_request_id: str):
+    """Find a queue row after an uncertain RPC response without creating a duplicate."""
+    if not SUPABASE_SERVER_KEY:
+        return None
+    rows = server_rest_request(
+        "GET",
+        "automation_orders",
+        params={
+            "select": "*",
+            "purchase_request_id": f"eq.{purchase_request_id}",
+            "limit": "1",
+        },
+    ) or []
+    return rows[0] if rows else None
+
+
 def enqueue_automation_order(purchase_request_id: str, employee_id: int, ad_method: str, quantity: int, source_files: list[dict]):
     if ad_method not in {"1.0", "2.0"}:
         return None
-    result = cloud_db.rpc("enqueue_automation_order", {
-        "p_purchase_request_id": purchase_request_id,
-        "p_employee_id": employee_id,
-        "p_ad_method": ad_method,
-        "p_quantity": quantity,
-        "p_source_files": source_files,
-    }).execute()
+    try:
+        existing = find_automation_order_by_request(purchase_request_id)
+    except Exception:
+        # The RPC remains the primary path when the recovery lookup is unavailable.
+        logging.exception("Не удалось проверить существующую заявку %s", purchase_request_id)
+        existing = None
+    if existing:
+        return existing
+
+    try:
+        result = cloud_db.rpc("enqueue_automation_order", {
+            "p_purchase_request_id": purchase_request_id,
+            "p_employee_id": employee_id,
+            "p_ad_method": ad_method,
+            "p_quantity": quantity,
+            "p_source_files": source_files,
+        }).execute()
+    except Exception:
+        # The RPC may have committed the row before its response was lost.
+        try:
+            existing = find_automation_order_by_request(purchase_request_id)
+        except Exception:
+            existing = None
+        if existing:
+            logging.warning("Заявка %s уже создана несмотря на ошибку ответа RPC", purchase_request_id)
+            return existing
+        raise
+
     data = result.data or {}
     if not data.get("success"):
         raise RuntimeError(data.get("message", "automation order was not created"))
