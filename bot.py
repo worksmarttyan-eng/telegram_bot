@@ -751,7 +751,8 @@ async def purchase_position_button(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 @router.message(F.text == "Автоматизация")
-async def automation_menu(message: Message):
+async def automation_menu(message: Message, state: FSMContext):
+    await state.clear()
     if message.from_user.id != OWNER_ID:
         return
     try:
